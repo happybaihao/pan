@@ -1,17 +1,10 @@
-# 木偶4k py 源 —— 环境容错/自检版
-# 改动：1) ssl/gzip/zlib 缺失时不再崩溃  2) 不依赖 types.SimpleNamespace
-#       3) 加载或取数失败时，源列表会显示一条"点我看原因"的诊断条目
-#       4) 其余逻辑与原版完全一致
 # 木偶4k 网盘采集源（搜索/分类 -> 详情抓夸克 UC 115 分享 -> 直接播）
 # 零依赖单文件：底座 + 三个网盘驱动都在这一个文件里。要改 cookie 去配置的 ext 里改，别改这里。
 # 站点域名、三个盘的 cookie 都能在 ext 里覆盖。
 
 # ======================= 内联模块 =======================
 
-class _NS(object):
-    def __init__(self, **kw):
-        self.__dict__.update(kw)
-
+import types
 
 _PB_SRC = r'''# -*- coding: utf-8 -*-
 """网盘驱动公共底座（只用标准库，客户端的 py 环境不需要装的任何东西）
@@ -23,37 +16,24 @@ _PB_SRC = r'''# -*- coding: utf-8 -*-
     local.get/set   ->  kv_get / kv_set
 """
 
-try:
-    import gzip
-except ImportError:
-    gzip = None
+import gzip
 import hashlib
 import json
 import os
 import re
-try:
-    import ssl
-except ImportError:
-    ssl = None
+import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-try:
-    import zlib
-except ImportError:
-    zlib = None
+import zlib
 
 UA_PC = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
-_CTX = None
-try:
-    _CTX = ssl.create_default_context()
-    _CTX.check_hostname = False
-    _CTX.verify_mode = ssl.CERT_NONE
-except Exception:
-    pass
+_CTX = ssl.create_default_context()
+_CTX.check_hostname = False
+_CTX.verify_mode = ssl.CERT_NONE
 
 _DEBUG = True
 
@@ -187,17 +167,17 @@ def http(url, method="GET", headers=None, body=None, data=None,
     for _ in range(max(1, retry + 1)):
         try:
             req = _mk_request(url, method, headers, body)
-            with (urllib.request.urlopen(req, timeout=timeout, context=_CTX) if _CTX else urllib.request.urlopen(req, timeout=timeout)) as r:
+            with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
                 content = r.read()
                 enc = (r.headers.get("Content-Encoding") or "").lower()
                 if enc == "gzip":
                     try:
-                        content = gzip.decompress(content) if gzip else content
+                        content = gzip.decompress(content)
                     except Exception:
                         pass
                 elif enc == "deflate":
                     try:
-                        content = zlib.decompress(content) if zlib else content
+                        content = zlib.decompress(content)
                     except Exception:
                         pass
                 hs = {k.lower(): v for k, v in r.headers.items()}
@@ -213,7 +193,7 @@ def http(url, method="GET", headers=None, body=None, data=None,
                 txt = e.read()
                 enc = (e.headers.get("Content-Encoding") or "").lower()
                 if enc == "gzip":
-                    txt = gzip.decompress(txt) if gzip else txt
+                    txt = gzip.decompress(txt)
                 txt = txt.decode("utf-8", "ignore")
             except Exception:
                 txt = ""
@@ -1651,14 +1631,10 @@ def home(filter=False):
 def homeVod():
     try:
         html, base = _get("/index.php")
-        ls = _parse_items(html, base)[:24]
-        if not ls:
-            return {"list": [_diag_list("木偶4k 抓到页面但没解析出影片(点我看原因)",
-                                        "页面结构可能变了，或返回的不是列表页。base=%s 页面长度=%d" % (base, len(html)))["list"][0]]}
-        return {"list": ls}
+        return {"list": _parse_items(html, base)[:24]}
     except Exception as e:
         log(TAG, "homeVod fail", e)
-        return {"list": [_diag_list("木偶4k 取数失败(点我看原因)", ("%s: %s" % (type(e).__name__, e))[:600])["list"][0]]}
+        return {"list": []}
 
 
 def category(tid="1", pg="1", filter=False, extend=None):
@@ -1870,47 +1846,90 @@ def _boot():
     gp = load(_P115_SRC, "pan115")
 
     env = dict(base)
-    env["quark"] = _NS(**gq)
-    env["uc"] = _NS(**gu)
-    env["pan115"] = _NS(**gp)
+    env["quark"] = types.SimpleNamespace(**gq)
+    env["uc"] = types.SimpleNamespace(**gu)
+    env["pan115"] = types.SimpleNamespace(**gp)
     exec(compile(_strip(_SELF_SRC), "spider", "exec"), env)
     return env
 
 
-# ===== 自检：加载失败时把错误直接显示成一条"影片"，方便在 OK影视里定位 =====
-def _diag_list(title, detail):
-    try:
-        body = jdumps({"list": [{
-            "vod_id": "diag",
-            "vod_name": title,
-            "vod_pic": "",
-            "vod_remarks": "点我看看诊断",
-            "vod_content": detail,
-        }]})
-        return body
-    except Exception:
-        return '{"list":[]}'
+_ENV = _boot()
+globals().update({k: v for k, v in _ENV.items() if not k.startswith("__")})
+
+
+# =====================================================================
+# ===== OK影视 标准 Spider 外壳（驱动/内部函数全部原样不动，仅做适配） =====
+# =====================================================================
+# OK影视 的 py 引擎要求：class Spider(BaseSpider)，方法返回 dict（非 JSON 字符串）
+# 下面把这些现成的模块级函数包装成标准方法，保证驱动逻辑零改动。
+try:
+    import sys as _sys
+    _sys.path.append('..')
+    from base.spider import Spider as _BaseSpider
+except Exception:
+    class _BaseSpider(object):
+        pass
 
 try:
-    _ENV = _boot()
-    globals().update({k: v for k, v in _ENV.items() if not k.startswith("__")})
-    _BOOT_OK = True
-except Exception as _e:
-    _BOOT_OK = False
-    _BOOT_ERR = ("%s: %s" % (type(_e).__name__, _e))[:600]
-    # 兜底接口：让源至少能显示诊断，而不是一片空白
-    def home(filter=False):
-        return _diag_list("木偶4k 加载失败(点我看原因)", _BOOT_ERR)
-    def homeVod():
-        return {"list": []}
-    def category(tid="1", pg="1", filter=False, extend=None):
-        return _diag_list("木偶4k 加载失败(点我看原因)", _BOOT_ERR)
-    def search(wd="", quick=False, pg="1"):
-        return _diag_list("木偶4k 加载失败(点我看原因)", _BOOT_ERR)
-    def detail(id=None, *a, **kw):
-        return _diag_list("木偶4k 加载失败(点我看原因)", _BOOT_ERR)
-    def play(flag=None, id=None, vipFlags=None, *a, **kw):
-        return jdumps({"parse": 0, "url": "", "error": "加载失败: " + _BOOT_ERR[:200]})
-    homeContent = home; categoryContent = category
-    detailContent = lambda ids: detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids)
-    searchContent = search; playerContent = play
+    _ENV2 = globals()   # 函数已由 globals().update 注入
+except Exception:
+    _ENV2 = globals()
+
+
+def _jd(x):
+    """内部函数返回 JSON 字符串 -> 转成 dict；已是 dict 则原样。"""
+    if isinstance(x, dict):
+        return x
+    if isinstance(x, str):
+        try:
+            return jloads(x, {})
+        except Exception:
+            return {}
+    return x if isinstance(x, dict) else {}
+
+
+class Spider(_BaseSpider):
+    def __init__(self):
+        try:
+            super(Spider, self).__init__()
+        except Exception:
+            pass
+        self._ext = {}
+
+    def init(self, extend=""):
+        self._ext = extend if isinstance(extend, dict) else {}
+        try:
+            init(self._ext)
+        except Exception:
+            pass
+        return self
+
+    def getName(self):
+        return TAG
+
+    def isVideoFormat(self, url):
+        return False
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
+
+    def homeContent(self, filter):
+        return _jd(home(filter))
+
+    def homeVideoContent(self):
+        return homeVod()
+
+    def categoryContent(self, tid, pg, filter, extend):
+        return _jd(category(tid, pg, filter, extend))
+
+    def searchContent(self, key, quick, pg="1"):
+        return _jd(search(key, quick, pg))
+
+    def detailContent(self, ids):
+        return _jd(detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids))
+
+    def playerContent(self, flag, id, vipFlags):
+        return _jd(play(flag, id, vipFlags))
