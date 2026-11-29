@@ -920,7 +920,7 @@ class UC(object):
             dl = (o or {}).get("download_url") or ""
             if dl.startswith("http"):
                 res = jdumps({"parse": 0, "url": dl,
-                              "header": {"User-Agent": UA, "Referer": dl + " ",
+                              "header": {"User-Agent": UA, "Referer": dl + "\\ ",
                                          "Accept-Encoding": "identity"}})
                 self._nolongin_cache[key] = (time.time() + 60, res)
                 return res
