@@ -158,15 +158,72 @@ def _mk_request(url, method="GET", headers=None, body=None):
     return req
 
 
+# 连接池会话：复用 TCP/TLS 连接，解决 UC 播放"卡顿"（每次请求重新握手很慢）
+try:
+    import requests as _requests
+    _Session = _requests.Session()
+    _Session.verify = False
+    try:
+        _requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+except Exception:
+    _requests = None
+    _Session = None
+
+
 def http(url, method="GET", headers=None, body=None, data=None,
          timeout=25, retry=1, raw=False):
-    """统一请求。data= 等价于原 js 的 data（自动 JSON 序列化）."""
+    """统一请求。data= 等价于原 js 的 data（自动 JSON 序列化）。
+    优先用 requests.Session（连接复用/更快）；不可用时降级 urllib。"""
     if data is not None and body is None:
         body = data
+    h = {}
+    if headers:
+        for k, v in headers.items():
+            if v is not None:
+                h[k] = v
+    # ---- 首选：requests.Session（连接池） ----
+    if _Session is not None:
+        kw = {}
+        if body is not None:
+            if isinstance(body, (dict, list)):
+                kw["json"] = body
+            else:
+                if not any(k.lower() == "content-type" for k in h):
+                    h["Content-Type"] = "application/json"
+                kw["data"] = body
+        last = None
+        for _ in range(max(1, retry + 1)):
+            try:
+                r = _Session.request(method.upper(), url, headers=h, timeout=timeout, **kw)
+                content = r.content
+                hs = {k.lower(): v for k, v in r.headers.items()}
+                if raw:
+                    return Resp(r.status_code, content, hs, getattr(r, "url", url))
+                try:
+                    text = content.decode("utf-8")
+                except Exception:
+                    text = content.decode("utf-8", "ignore")
+                return Resp(r.status_code, text, hs, getattr(r, "url", url))
+            except Exception as e:
+                last = e
+        log("http fail(requests)", url[:120], last)
+        return Resp(0, "", {}, url)
+    # ---- 降级：urllib（保留原逻辑，去掉阻塞 sleep） ----
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            body = jdumps(body)
+            if not any(k.lower() == "content-type" for k in h):
+                h["Content-Type"] = "application/json"
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+    req = urllib.request.Request(url, data=body,
+                                 headers=dict({"User-Agent": UA_PC, "Accept": "*/*"}, **h),
+                                 method=method.upper())
     last = None
     for _ in range(max(1, retry + 1)):
         try:
-            req = _mk_request(url, method, headers, body)
             with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as r:
                 content = r.read()
                 enc = (r.headers.get("Content-Encoding") or "").lower()
@@ -198,12 +255,10 @@ def http(url, method="GET", headers=None, body=None, data=None,
             except Exception:
                 txt = ""
             hs = {k.lower(): v for k, v in (e.headers or {}).items()}
-            # 4xx 也把 body 交回去，网盘接口经常用 body 里的 code 表达业务错误
             return Resp(e.code, txt, hs, url)
         except Exception as e:
             last = e
-            time.sleep(0.6)
-    log("http fail", url[:120], last)
+    log("http fail(urllib)", url[:120], last)
     return Resp(0, "", {}, url)
 
 
@@ -750,7 +805,7 @@ class UC(object):
             d = r.json({}) or {}
             if d:
                 return d
-            time.sleep(1)
+            time.sleep(0.15)
         return {}
 
     def _api(self, path, data=None, method="post", retry=3):
@@ -772,7 +827,7 @@ class UC(object):
             d = r.json({}) or {}
             if d:
                 return d
-            time.sleep(1)
+            time.sleep(0.15)
         return {}
 
     # ---------------- 分享 ----------------
@@ -920,7 +975,7 @@ class UC(object):
             fids = ((t.get("data") or {}).get("save_as") or {}).get("save_as_top_fids") or []
             if fids:
                 return fids[0]
-            time.sleep(1)
+            time.sleep(0.4)
         return None
 
     def download_url(self, fid):
@@ -1158,7 +1213,7 @@ class Pan115(object):
                  headers=self.headers(extra={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}),
                  body="cid[0]=%s&rid[0]=%s" % (cid, cid))
         cid = self.create_folder(CACHE_FOLDER)
-        time.sleep(0.5)
+        time.sleep(0.2)
         return cid
 
     def all_videos_in(self, cid):
@@ -1897,7 +1952,20 @@ class Spider(_BaseSpider):
         self._ext = {}
 
     def init(self, extend=""):
-        self._ext = extend if isinstance(extend, dict) else {}
+        # OK影视 传进来的 extend 可能是 dict / JSON 字符串 / 配置文件路径，全部兼容
+        ext = {}
+        try:
+            if isinstance(extend, dict):
+                ext = extend
+            elif isinstance(extend, str) and extend.strip():
+                s = extend.strip()
+                if s.startswith("{"):
+                    ext = jloads(s, {}) or {}
+                elif s.startswith(("http://", "https://", "./", "../", "/")) or s.endswith((".json", ".txt")):
+                    ext = jloads(read_ext_value(s), {}) or {}
+        except Exception:
+            ext = {}
+        self._ext = ext if isinstance(ext, dict) else {}
         try:
             init(self._ext)
         except Exception:
