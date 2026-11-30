@@ -2434,52 +2434,93 @@ def proxy(params=None):
     return "{}"
 
 
-# 客户端认哪套名字都能调
-homeContent = home
-categoryContent = category
-detailContent = lambda ids: detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids)
-searchContent = search
-playerContent = play
-home_vod = homeVod
+# 客户端认哪套名字都能调（模块级函数也统一转成 dict，兼容只走模块函数的引擎）
+def homeContent(_filter=False):
+    return _jd(home(_filter), {})
+
+
+def categoryContent(tid="movie", pg="1", filter=False, extend=None):
+    return _jd(category(tid, pg, filter, extend), {})
+
+
+def detailContent(ids):
+    return _jd(detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids), {})
+
+
+def searchContent(wd="", quick=False, pg="1"):
+    return _jd(search(wd, quick, pg), {})
+
+
+def playerContent(flag=None, id=None, vipFlags=None):
+    return _jd(play(flag, id, vipFlags), {})
+
+
+def home_vod():
+    return _jd(homeVod(), {})
 
 
 try:
     from base.spider import Spider as _BaseSpider
 except Exception:
-    _BaseSpider = object
+    class _BaseSpider(object):
+        pass
 
 
 class Spider(_BaseSpider):
-    def init(self, extend=""):
-        return init(jloads(extend, {}) if isinstance(extend, str) else (extend or {}))
+    def __init__(self):
+        try:
+            super(Spider, self).__init__()
+        except Exception:
+            pass
+        self._ext = {}
 
-    def homeContent(self, filter):
-        return home(filter)
+    def init(self, extend=""):
+        # OK影视 传进来的 extend 可能是 dict / JSON 字符串 / 配置文件地址，全部兼容
+        ext = {}
+        try:
+            if isinstance(extend, dict):
+                ext = extend
+            elif isinstance(extend, str) and extend.strip():
+                s = extend.strip()
+                if s.startswith("{"):
+                    ext = jloads(s, {}) or {}
+                elif s.startswith(("http://", "https://", "./", "../", "/")) or s.endswith((".json", ".txt")):
+                    ext = jloads(read_ext_value(s), {}) or {}
+        except Exception:
+            ext = {}
+        self._ext = ext if isinstance(ext, dict) else {}
+        try:
+            init(self._ext)
+        except Exception as e:
+            log(TAG, "spider init fail", e)
+        return self
+
+    def getName(self):
+        return TAG
+
+    def isVideoFormat(self, url):
+        return False
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
+
+    def homeContent(self, filter=False):
+        return _jd(home(filter), {})
 
     def homeVideoContent(self):
-        return homeVod()
+        return _jd(homeVod(), {})
 
     def categoryContent(self, tid, pg, filter, extend):
-        return category(tid, pg, filter, extend)
+        return _jd(category(tid, pg, filter, extend), {})
 
     def detailContent(self, ids):
-        return detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids)
+        return _jd(detail(ids[0] if isinstance(ids, (list, tuple)) and ids else ids), {})
 
-    def searchContent(self, key, quick, pg="1"):
-        return search(key, quick, pg)
+    def searchContent(self, key, quick=False, pg="1"):
+        return _jd(search(key, quick, pg), {})
 
-    def playerContent(self, flag, id, vipFlags):
-        return play(flag, id, vipFlags)
-
-
-# =====================================================================
-# 本地自测（客户端加载时不会执行）
-# =====================================================================
-if __name__ == "__main__":
-    print("[自测] init ...")
-    init({})
-    print("[自测] home ->", home()[:120])
-    print("[自测] search 红海 ...")
-    r = jloads(search("红海"), {}) or {}
-    for it in (r.get("list") or [])[:3]:
-        print("        -", it.get("vod_name"), "|", it.get("vod_remarks"))
+    def playerContent(self, flag, id, vipFlags=None):
+        return _jd(play(flag, id, vipFlags), {})
