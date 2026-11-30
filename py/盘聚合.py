@@ -1657,8 +1657,9 @@ CATS = [
 # 每个站自己的分类 id（MacCMS 这层是站方定的，不能共用）
 CAT_MAP = {
     "mu": {"movie": "1", "tv": "2", "anime": "3", "variety": "29", "doc": "4", "hd": "25"},
-    "hj": {"movie": "1", "tv": "2", "anime": "3", "variety": "21", "doc": "4", "short": "23",
-           "hd": "22", "s4k": "24"},
+    # 花卷站真实只有 1/2/3/21/22 五个分类；4/23/24 站点不认，会回退成默认列表（表现为串内容），
+    # 所以这里只留站点存在的 id：doc/short 交给聚影补，s4k 无源就不在首页展示
+    "hj": {"movie": "1", "tv": "2", "anime": "3", "variety": "21", "hd": "22"},
     "jy": {"movie": "movie", "tv": "tv", "anime": "anime", "doc": "doc",
            "variety": "variety", "short": "other"},
 }
@@ -1826,12 +1827,16 @@ def _parse_maccms_list(html, base):
         if vid in seen:
             # 同一部片多条链接时，只补空缺字段
             continue
-        start = html.rfind("<div", 0, m.start())
-        start = min(x for x in (start, m.start()) if x >= 0)
+        # 卡片起点必须是当前 <a> 标签本身。原来往前找 800 字符，会把上一个卡片的
+        # 标题/封面吃进来，导致「列表片名」和「详情链接」整体错位一位。
+        a_start = html.rfind("<a", 0, m.start())
+        seg_start = a_start if a_start >= 0 else max(0, m.start() - 300)
+        a_end = html.find(">", m.start())
+        open_tag = html[seg_start:(a_end + 1) if a_end >= 0 else m.start()]
         end = hits[i + 1].start() if i + 1 < len(hits) else min(len(html), m.start() + 4000)
-        chunk = html[max(0, m.start() - 800):end]
+        chunk = html[seg_start:end]
 
-        name = _attr_of(m.group(0), "title")
+        name = _attr_of(open_tag, "title")
         if not name:
             im = _IMG_RE.search(chunk)
             if im:
@@ -1898,7 +1903,7 @@ def _cat_page(key, tid, pg, order):
     pc = _pagecount(html, pg)
     for it in items:
         it["vod_id"] = key + "|" + it["_href"]
-        it["vod_remarks"] = (it.get("vod_remarks") or "")
+        it["vod_remarks"] = str(it.get("vod_remarks") or "")
     return items, (pc or (pg + 1 if items else pg))
 
 
@@ -1963,7 +1968,7 @@ def _jy_cat(tid, pg):
             "vod_id": "jy|movie_%s" % it.get("id"),
             "vod_name": it.get("title") or "",
             "vod_pic": _fix_pic(it.get("cover") or ""),
-            "vod_remarks": it.get("year") or "",
+            "vod_remarks": str(it.get("year") or ""),
             "vod_tag": "folder",
             "_jy": "movie_%s" % it.get("id"),
         })
@@ -1981,7 +1986,7 @@ def _jy_search(wd, pg):
             "vod_id": "jy|movie_%s" % it.get("id"),
             "vod_name": it.get("title") or "",
             "vod_pic": _fix_pic(it.get("cover") or it.get("cover_url") or ""),
-            "vod_remarks": it.get("completion_status_display") or it.get("year") or "",
+            "vod_remarks": str(it.get("completion_status_display") or it.get("year") or ""),
             "vod_tag": "folder",
             "_jy": "movie_%s" % it.get("id"),
         })
@@ -2171,10 +2176,19 @@ def init(ext=None):
 
 
 def home(filter=False):
+    keys = _ST["enable"] or list(CAT_MAP.keys())
+
+    def _has_src(tid):
+        return any(tid in (CAT_MAP.get(k) or {}) for k in keys)
+
     classes = []
     for tid, name in CATS:
+        # 只展示至少有一个启用站支持的分类，避免点进去是空页
+        if not _has_src(tid):
+            continue
         classes.append({"type_id": tid, "type_name": name})
-    classes.append({"type_id": "s4k", "type_name": "4K原盘"})
+    if _has_src("s4k"):
+        classes.append({"type_id": "s4k", "type_name": "4K原盘"})
     filters = {}
     ob = {"key": "orderby", "name": "排序", "value": [
         {"n": "按人气", "v": "hits"}, {"n": "按时间", "v": "time"}, {"n": "按评分", "v": "score"},
@@ -2216,7 +2230,11 @@ def category(tid="movie", pg="1", filter=False, extend=None):
             continue
         items, p = r
         for it in items:
-            nk = re.sub(r"\s+", "", (it.get("vod_name") or "")) + "|" + (it.get("vod_remarks") or "")
+            # vod_remarks 可能是 int（聚影的 year），统一转字符串再拼，避免 TypeError 拖垮整个分类
+            it["vod_name"] = str(it.get("vod_name") or "")
+            it["vod_remarks"] = str(it.get("vod_remarks") or "")
+            # 按片名去重（原来带上备注一起比，同一个片在不同站的备注不同，会重复出现两次）
+            nk = re.sub(r"\s+", "", it["vod_name"]).lower()
             if nk in seen_name:
                 continue
             seen_name.add(nk)
@@ -2254,8 +2272,9 @@ def search(wd="", quick=False, pg="1"):
             tag = {"mu": "木偶", "hj": "花卷", "jy": "聚影"}.get(key, key)
             if name_key in merged:
                 cur = merged[name_key]
-                if it.get("vod_remarks") and it["vod_remarks"] not in cur["_raw"]:
-                    cur["_raw"].append(it["vod_remarks"])
+                _rm = str(it.get("vod_remarks") or "")
+                if _rm and _rm not in cur["_raw"]:
+                    cur["_raw"].append(_rm)
                 cur["_src"].append([key, it.get("_href") or it.get("_jy") or it.get("vod_id")])
                 if not cur.get("vod_pic") and it.get("vod_pic"):
                     cur["vod_pic"] = it["vod_pic"]
@@ -2266,7 +2285,7 @@ def search(wd="", quick=False, pg="1"):
                     "vod_pic": it.get("vod_pic") or "",
                     "vod_remarks": "",
                     "vod_tag": it.get("vod_tag") or "",
-                    "_raw": [it["vod_remarks"]] if it.get("vod_remarks") else [],
+                    "_raw": [str(it["vod_remarks"])] if it.get("vod_remarks") else [],
                     "_src": [[key, it.get("_href") or it.get("_jy") or it.get("vod_id")]],
                     "_tags": [tag],
                 }
@@ -2280,7 +2299,7 @@ def search(wd="", quick=False, pg="1"):
             if s not in srcs:
                 srcs.append(s)
         v["vod_id"] = jdumps({"k": srcs})
-        remark = "·".join(v["_raw"][:1])
+        remark = "·".join(str(x) for x in v["_raw"][:1])
         tags = "".join(v["_tags"])
         v["vod_remarks"] = (tags + ("｜" + remark if remark else "")) if remark or tags else ""
         v.pop("_raw", None)
@@ -2299,7 +2318,7 @@ def _detail_one(key, ref):
         d = _jy_api("/api/app/movie/%s/" % mid)
         if d:
             meta = {"vod_name": d.get("title") or "", "vod_pic": _fix_pic(d.get("cover") or ""),
-                    "vod_content": d.get("description") or "", "vod_remarks": d.get("year") or ""}
+                    "vod_content": d.get("description") or "", "vod_remarks": str(d.get("year") or "")}
         return meta, links, []
     base = _site_base(key) if ref and not str(ref).startswith("http") else ""
     url = _abs_url(ref, base) if base else str(ref)
@@ -2354,7 +2373,7 @@ def detail(id=None, *a, **kw):
         if meta:
             for f in ("vod_name", "vod_pic", "vod_content", "vod_remarks"):
                 if not vod.get(f) and meta.get(f):
-                    vod[f] = meta[f]
+                    vod[f] = str(meta[f])
         for l in links:
             if l not in all_links:
                 all_links.append(l)
