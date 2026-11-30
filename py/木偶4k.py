@@ -1438,18 +1438,30 @@ def _get(path, extra=None):
     ok = _ST["ok"]
     order = ([ok] if ok in sites else []) + [s for s in sites if s != ok]
     last = "无可用域名"
-    for base in order:
-        url = path if path.startswith("http") else base + path
-        r = http(url, headers=_headers(base, extra), timeout=18, retry=0)
-        body = r.content or ""
-        low = body.lower()
-        if getattr(r, "code", 0) == 200 and len(body) > 300 and ("<html" in low or "<!doctype" in low):
-            if ok != base:
-                _ST["ok"] = base
-                log(TAG, "改用站点", base)
-            return body, base
-        last = "%s 返回 HTTP%s / %d 字节" % (base, getattr(r, "code", 0), len(body))
-        log(TAG, "站点不可用：", last)
+    # 站点有"搜索间隔8秒"的反爬限制：命中拦截页时等待后重试，避免电视端快速搜索拿到空列表
+    for attempt in range(3):
+        blocked = False
+        for base in order:
+            url = path if path.startswith("http") else base + path
+            r = http(url, headers=_headers(base, extra), timeout=18, retry=0)
+            body = r.content or ""
+            low = body.lower()
+            # 识别站点反爬提示页（"请不要频繁操作，搜索时间间隔为8秒"）
+            if ("mac_msg_jump" in low or "请不要频繁操作" in body or "搜索时间间隔" in body):
+                blocked = True
+                last = "站点反爬拦截(需间隔8秒)"
+                continue
+            if getattr(r, "code", 0) == 200 and len(body) > 300 and ("<html" in low or "<!doctype" in low):
+                if ok != base:
+                    _ST["ok"] = base
+                    log(TAG, "改用站点", base)
+                return body, base
+            last = "%s 返回 HTTP%s / %d 字节" % (base, getattr(r, "code", 0), len(body))
+        if blocked and attempt < 2:
+            log(TAG, "命中搜索间隔限制，等待后重试", "第%d次" % (attempt + 1))
+            time.sleep(9)
+            continue
+        break
     raise RuntimeError("木偶站点都连不上（%s）" % last)
 
 
