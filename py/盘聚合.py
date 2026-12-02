@@ -1917,7 +1917,7 @@ def _search_site(key, wd):
 
 
 # ---------------------------------------------------------------- 聚影
-_JY = {"token": "", "tries": 0}
+_JY = {"token": "", "tries": 0, "cool_until": 0, "cool_msg": ""}
 
 
 def _jy_api(path, method="GET", data=None, need_token=False):
@@ -1925,13 +1925,25 @@ def _jy_api(path, method="GET", data=None, need_token=False):
     h = {"User-Agent": UA_MV, "Referer": base + "/"}
     if _JY["token"]:
         h["x-app-user-token"] = _JY["token"]
+    # 聚影有 resource_read_cooldown 冷静期，触发后所有接口都返回 rate_limited，
+    # 冷静期内直接短路，别再反复请求把冷静期越顶越长。
+    if _JY.get("cool_until", 0) > time.time():
+        return {}
     try:
         r = http(base + path, method=method, headers=h, data=data, timeout=20)
         d = jloads(r.content or "", {}) or {}
     except Exception as e:
         log(TAG, "聚影接口异常", e)
         return {}
-    if d.get("error") and need_token:
+    if str(d.get("status") or "").lower() == "error" or d.get("error"):
+        if d.get("code") == "rate_limited":
+            try:
+                wait = int(d.get("retry_after") or 60)
+            except Exception:
+                wait = 60
+            _JY["cool_until"] = time.time() + min(max(wait, 1), 3600)
+            _JY["cool_msg"] = str(d.get("message") or "聚影限流")
+            log(TAG, "聚影限流，冷静 %s 秒" % wait)
         return {}
     return d
 
@@ -1939,6 +1951,8 @@ def _jy_api(path, method="GET", data=None, need_token=False):
 def _jy_login():
     if _JY["token"]:
         return _JY["token"]
+    if _JY.get("cool_until", 0) > time.time():
+        return ""
     if not (_ST["jy_user"] and _ST["jy_pass"]):
         return ""
     d = _jy_api("/api/app/login/", method="POST",
@@ -1947,6 +1961,7 @@ def _jy_login():
     if tok:
         _JY["token"] = tok
         kv_set("panagg_jy_token", tok)
+        kv_set("panagg_jy_token_ts", time.time())
     return tok
 
 
@@ -2152,7 +2167,14 @@ def init(ext=None):
         _ST["jy_user"] = str(ext.get("jy_user") or _ST["jy_user"] or "")
         _ST["jy_pass"] = str(ext.get("jy_pass") or _ST["jy_pass"] or "")
         _ST["jy_base"] = (ext.get("jy_site") or _ST["jy_base"]).rstrip("/")
-        _JY["token"] = kv_get("panagg_jy_token", "") or ""
+        # 缓存 token 超过 6 天就丢弃重登（token 本身 7 天过期），避免拿过期 token 静默取不到资源
+        _cached_tok = kv_get("panagg_jy_token", "") or ""
+        try:
+            _tok_age = time.time() - float(kv_get("panagg_jy_token_ts", 0) or 0)
+        except Exception:
+            _tok_age = 1e9
+        _JY["token"] = _cached_tok if _tok_age < 6 * 86400 else ""
+        _JY["cool_until"] = 0
 
         # 4) 开关 & 并发
         en = ext.get("enable") or "mu,hj,jy"
@@ -2270,6 +2292,8 @@ def search(wd="", quick=False, pg="1"):
                 if _rm and _rm not in cur["_raw"]:
                     cur["_raw"].append(_rm)
                 cur["_src"].append([key, it.get("_href") or it.get("_jy") or it.get("vod_id")])
+                if tag not in cur["_tags"]:
+                    cur["_tags"].append(tag)
                 if not cur.get("vod_pic") and it.get("vod_pic"):
                     cur["vod_pic"] = it["vod_pic"]
             else:
@@ -2294,7 +2318,7 @@ def search(wd="", quick=False, pg="1"):
                 srcs.append(s)
         v["vod_id"] = jdumps({"k": srcs})
         remark = "·".join(str(x) for x in v["_raw"][:1])
-        tags = "".join(v["_tags"])
+        tags = "·".join(v["_tags"])
         v["vod_remarks"] = (tags + ("｜" + remark if remark else "")) if remark or tags else ""
         v.pop("_raw", None)
         v.pop("_src", None)
