@@ -41,20 +41,8 @@ import zlib
     http() / req()  ->  http()
     CryptoJS.MD5    ->  md5_hex()
     CryptoJS.SHA256 ->  sha256_hex()
-    local.get/set   ->  kv_get / kv_set
+        local.get/set   ->  kv_get / kv_set
 """
-
-import gzip
-import hashlib
-import json
-import os
-import re
-import ssl
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zlib
 
 UA_PC = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -252,7 +240,7 @@ def is_video_or_music(name):
     return bool(VIDEO_EXT.search(name or "") or MUSIC_EXT.search(name or ""))
 
 
-_EP_PAT = re.compile(r"(?:S(\d{1,2}))?[Ee](\d{1,4})|第(\d{1,4})[集话期]|(\d{1,4})\.(?:mp4|mkv|avi|ts|m3u8)", re.I)
+_EP_PAT = re.compile(r"(?:S(\d{1,2}))?[Ee](\d{1,4})|第(\d{1,4})[集话期]|(\d{1,4})\.(?:mp4|mkv|avi|ts|m3u8|mp3|m4a|flac|aac|wav)", re.I)
 
 
 def _ep_key(name):
@@ -264,7 +252,11 @@ def _ep_key(name):
     if m.group(3):
         return (0, int(m.group(3)))
     if m.group(4):
-        return (0, int(m.group(4)))
+        ep = int(m.group(4))
+        # 纯数字文件名：1080/720/480/2160 是分辨率不是集数；超过 500 也基本不是集数
+        if ep in (480, 720, 1080, 2160) or ep > 500:
+            return (0, 0)
+        return (0, ep)
     return (0, 0)
 
 
@@ -293,7 +285,7 @@ def fmt_size(n):
 
 
 def fmt_video_name(name, size=None):
-    base = re.sub(r"\.(mp4|mkv|avi|mov|flv|wmv|ts|m2ts|rmvb|webm)$", "", name or "", flags=re.I)
+    base = re.sub(r"\.(mp4|mkv|avi|mov|flv|wmv|ts|m2ts|rmvb|webm|mpg|mpeg|iso|mp3|m4a|flac|aac|wav|ape|ogg)$", "", name or "", flags=re.I)
     base = re.sub(r"[\[\]【】]", " ", base)
     base = re.sub(r"\s+", " ", base).strip()
     if size:
@@ -861,8 +853,9 @@ class UC(object):
                     if it.get("dir") is True:
                         if page == 1:
                             queue.append(it.get("fid"))
-                    elif it.get("file") is True or is_video(it.get("file_name") or ""):
-                        if not is_video(it.get("file_name") or "") and it.get("obj_category") != "video":
+                    elif it.get("file") is True or is_video_or_music(it.get("file_name") or ""):
+                        if (not is_video_or_music(it.get("file_name") or "")
+                                and it.get("obj_category") != "video"):
                             continue
                         if int(it.get("size") or 0) < 5 * 1024 * 1024:
                             continue
@@ -1141,7 +1134,8 @@ class Pan115(object):
             sub = []
             for it in items or []:
                 if it.get("fid"):
-                    if is_video(it.get("n") or "") or it.get("class") == "AVI" or it.get("ico") == "video":
+                    if (is_video_or_music(it.get("n") or "") or it.get("class") == "AVI"
+                            or it.get("ico") == "video"):
                         videos.append({"fid": it.get("fid"), "file_name": it.get("n") or "",
                                        "pick_code": it.get("pc") or "", "size": it.get("s") or 0,
                                        "shareId": share_code, "password": pwd})
@@ -1207,7 +1201,7 @@ class Pan115(object):
                 if it.get("cid") and not it.get("fid"):
                     queue.append(it.get("cid"))
                 elif it.get("fid"):
-                    if is_video(it.get("n") or "") or it.get("class") == "AVI":
+                    if is_video_or_music(it.get("n") or "") or it.get("class") == "AVI":
                         out.append(it)
         return out
 
