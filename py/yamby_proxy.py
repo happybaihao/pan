@@ -7,7 +7,9 @@
 #   2) strm / 远程源（IsRemote / Container=strm / Protocol=http）走专用播放通路：
 #      自动跟随 Emby 的 302 拿到真实直链，m3u8 单独识别，多路回退，不再只拼死一个 stream 地址。
 #   3) Fields=MediaSources 被服务器拒绝时自动降级，不会因为一个字段把整个详情页搞空。
-#   4) 播放不创建会话、不上报播放状态（silentPlay 默认开）
+#   4) silentPlay=true  不创建会话、不上报播放状态（自建服默认，省事）
+#      silentPlay=false 播放时上报 PlaybackInfo + Sessions/Playing（公益服需要观看记录时打开）
+#      v4: 新增 reportProgress / reportInterval，后台定时上报 Progress 保持会话活跃
 import sys
 import json
 import time
@@ -65,9 +67,16 @@ class Spider(BaseSpider):
         self.clientName = str(cfg.get('deviceName', '') or 'Yamby')
         self.clientVersion = str(cfg.get('clientVersion', '') or '1.0.2')
 
-        # silentPlay: true = 播放时直接拼直链，完全不发 PlaybackInfo（服务端不会出现播放会话）
+        # silentPlay: true = 播放时直接拼直链，不发 PlaybackInfo / Sessions/Playing（不产生会话）
+        #             false = 播放时 POST PlaybackInfo 拿 PlaySessionId，再 POST Sessions/Playing
+        #                     上报开始播放，公益服需要观看记录/统计时打开
         self.silentPlay = bool(cfg.get('silentPlay', True))
-        # probe: silentPlay 时先试拉一点，直链不通再回退 PlaybackInfo
+        # reportProgress: silentPlay=false 时，后台按 reportInterval 秒定时上报
+        #                 Sessions/Playing/Progress 并递增 PositionTicks，保持会话活跃。
+        #                 公益服通常按会话存在/时长统计，关掉只剩"开始播放"一条。
+        self.reportProgress = bool(cfg.get('reportProgress', True))
+        self.reportInterval = max(10, int(cfg.get('reportInterval', 30) or 30))
+        # probe: 预留字段（当前版本播放决策未读取，保留兼容性）
         self.probe = bool(cfg.get('probe', True))
         # imageKey: 封面地址带上 api_key，服务器禁止匿名取图时也能显示
         self.imageKey = bool(cfg.get('imageKey', True))
@@ -371,6 +380,88 @@ class Spider(BaseSpider):
                 return []
         return []
 
+    # ---------------- 播放会话上报（公益服） ----------------
+    def _report_session_start(self, item_id, source_id, uid, token):
+        """silentPlay=false 时调用：建立 PlaybackInfo 会话并上报开始播放。
+        返回 (play_session_id, runtime_ticks)；失败返回 ('', 0)，不影响播放。
+        """
+        if self.silentPlay:
+            return '', 0
+        sid = ''
+        try:
+            r = self._rq('POST', '/emby/Items/%s/PlaybackInfo' % item_id, token=token,
+                         params={'UserId': uid} if uid else {}, body={})
+            if r is not None and r.status_code == 200:
+                sid = str(r.json().get('PlaySessionId') or '')
+        except Exception:
+            pass
+
+        # Emby/Jellyfin 的"开始播放"上报。DeviceId / DeviceName / Client / Version
+        # 与 init 里伪装的 Yamby 设备保持一致，服务端会话列表里看起来就是正常客户端。
+        try:
+            body = {
+                'ItemId': item_id,
+                'MediaSourceId': str(source_id or ''),
+                'PlaySessionId': sid,
+                'PositionTicks': 0,
+                'PlayMethod': 'DirectStream',
+                'CanSeek': True,
+                'IsPaused': False,
+                'DeviceId': self.deviceId,
+                'DeviceName': self.clientName,
+                'Client': self.clientName,
+                'Version': self.clientVersion,
+            }
+            self._rq('POST', '/emby/Sessions/Playing', token=token, body=body)
+        except Exception:
+            pass
+        return sid, 0
+
+    def _keep_session_alive(self, sid, item_id, source_id, uid, token):
+        """后台定时上报 Progress + 递增 PositionTicks，最后补发 Stopped。
+        TVBox 侧播放器无法回调结束，用最长 6 小时的守护线程兜底；
+        切换剧集/杀进程会随之终止，会话由服务端超时回收。
+        """
+        if not sid:
+            return
+        ticks = 0
+        iv = self.reportInterval
+        for _ in range(int(6 * 3600 / iv)):
+            time.sleep(iv)
+            ticks += iv * 10000000  # 1 秒 = 10,000,000 ticks
+            try:
+                r = self._rq('POST', '/emby/Sessions/Playing/Progress', token=token,
+                             body={
+                                 'ItemId': item_id,
+                                 'MediaSourceId': str(source_id or ''),
+                                 'PlaySessionId': sid,
+                                 'PositionTicks': ticks,
+                                 'PlayMethod': 'DirectStream',
+                                 'IsPaused': False,
+                                 'DeviceId': self.deviceId,
+                                 'DeviceName': self.clientName,
+                                 'Client': self.clientName,
+                                 'Version': self.clientVersion,
+                             })
+                if r is None or r.status_code >= 400:
+                    break
+            except Exception:
+                break
+        try:
+            self._rq('POST', '/emby/Sessions/Playing/Stopped', token=token,
+                     body={
+                         'ItemId': item_id,
+                         'MediaSourceId': str(source_id or ''),
+                         'PlaySessionId': sid,
+                         'PositionTicks': ticks,
+                         'DeviceId': self.deviceId,
+                         'DeviceName': self.clientName,
+                         'Client': self.clientName,
+                         'Version': self.clientVersion,
+                     })
+        except Exception:
+            pass
+
     @staticmethod
     def _is_remote(src):
         """判断一个 MediaSource 是不是 strm / 远程源"""
@@ -588,6 +679,9 @@ class Spider(BaseSpider):
             token = info['AccessToken']
             uid = info['User']['Id']
 
+            # silentPlay=false：上报会话。上报失败不阻断播放。
+            sid, _ = self._report_session_start(item_id, source_id, uid, token)
+
             src = self._lookup_source(item_id, source_id, uid, token)
             url, kind = self._build_play_url(item_id, source_id, uid, token, src, mode)
 
@@ -602,6 +696,17 @@ class Spider(BaseSpider):
             if kind == 'emby':
                 # 这条地址要回 Emby 服务器，token 走请求头（URL 里带 token 会被 nginx 拦）
                 hdr['X-Emby-Token'] = token
+                if sid:
+                    # 把流请求和刚建立的会话关联起来
+                    url += ('&' if '?' in url else '?') + 'PlaySessionId=' + sid
+            if sid and self.reportProgress:
+                try:
+                    t = threading.Thread(target=self._keep_session_alive,
+                                         args=(sid, item_id, source_id, uid, token))
+                    t.setDaemon(True)
+                    t.start()
+                except Exception:
+                    pass
             return {'url': url, 'header': hdr, 'parse': 0}
         except Exception as e:
             return {'url': '', 'msg': '播放解析异常: %s' % str(e)}
