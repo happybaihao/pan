@@ -184,8 +184,7 @@ P115_CACHE_TTL = 1800
 #   F\t<name>\t<cidx>\t<fid>\t<cid>      视频文件（约 13.7 万）
 #   D\t<name>\t<row_id>\t<cid>\t<pid>     目录（约 1.2 万）
 # 放在与 py 相同的静态托管下；可用站源 ext 的 115db_url 覆盖。
-SHARE115_DEFAULT_URL = ('https://445569.pages.dev/https://raw.githubusercontent.com/'
-                        'happybaihao/pan/main/115share_index.txt.gz')
+SHARE115_DEFAULT_URL = ('https://meow.668yun.top/api/s/U8n4e4yREynnMF2qbgwjnuqhjDy8Pc7w/115share_index.txt.gz')
 SHARE115_SEARCH_LIMIT = 40
 SHARE115_MAX_EPISODES = 60
 SHARE115_MAX_LINES = 12
@@ -607,6 +606,24 @@ class P115(object):
             except Exception:
                 self._s = None
         self._cache = _P115Cache()
+        # 115 风控规避：对 files/search 这类高频接口做全局节流 + 命中风控后的冷却
+        self._last_search = 0.0
+        self._cooldown_until = 0.0
+        self._min_search_gap = 1.5
+        self._risk_cooldown = 90.0
+
+    @staticmethod
+    def _is_risk(err):
+        s = str(err or '').lower()
+        return any(k in s for k in ('频繁', '太快', '风控', '验证码', 'captcha',
+                                    'too many', 'rate limit', '429', '稍后', '稍候', '滑动'))
+
+    def _cooldown_left(self):
+        left = self._cooldown_until - time.time()
+        return left if left > 0 else 0.0
+
+    def _enter_cooldown(self):
+        self._cooldown_until = time.time() + self._risk_cooldown
 
     @property
     def enabled(self):
@@ -743,21 +760,66 @@ class P115(object):
             r = self._s.post(url, data=payload, headers=self._headers(), timeout=self.timeout)
             data = r.json() if r.text else {}
         except Exception as e:
-            return False, 'request fail: %s' % e
+            return False, 'request fail: %s' % e, ''
         if data.get('state'):
-            return True, ''
+            d = data.get('data') or {}
+            pc = _p115_text(d.get('pickcode') or d.get('pick_code') or d.get('pc'))
+            return True, '', pc
         err = data.get('error') or data.get('msg') or 'transfer fail'
         if '已存在' in err or '重复' in err:
-            return True, ''
-        return False, err
+            return True, '', ''
+        return False, err, ''
+
+    def _list_saved_file(self, cid, exact_name):
+        """从保存目录列表里找 pickcode。比 files/search 温和得多，作为首选。"""
+        url = 'https://webapi.115.com/files'
+        params = {'aid': 1, 'cid': cid, 'o': 'user_ptime', 'asc': 0,
+                  'offset': 0, 'limit': 60, 'show_dir': 0, 'format': 'json'}
+        try:
+            r = self._s.get(url, params=params, headers=self._headers(), timeout=self.timeout)
+            items = (r.json() or {}).get('data') or []
+        except Exception:
+            return ''
+        if isinstance(items, dict):
+            items = items.get('files') or items.get('list') or []
+        target = _p115_text(exact_name)
+        base = _p115_basename(target).lower() if target else ''
+        for it in items:
+            if target and _p115_text(it.get('n') or it.get('name')) == target:
+                return _p115_text(it.get('pc') or it.get('pick_code') or it.get('pickcode'))
+        if base:
+            for it in items:
+                n = re.sub(r'\s*\(\d+\)$', '',
+                           _p115_basename(_p115_text(it.get('n') or it.get('name'))).lower())
+                if n == base or base in n:
+                    return _p115_text(it.get('pc') or it.get('pick_code') or it.get('pickcode'))
+        return ''
 
     def _search_my_files(self, keyword, exact_name=''):
+        # 风控规避：冷却期内直接跳过；全局最小间隔，避免短时连发搜索
+        if self._cooldown_left() > 0:
+            return ''
+        gap = time.time() - self._last_search
+        if gap < self._min_search_gap:
+            time.sleep(self._min_search_gap - gap)
+        self._last_search = time.time()
         url = 'https://webapi.115.com/files/search'
         params = {'search_value': keyword, 'type': 4, 'offset': 0, 'limit': 50,
                   'date': '', 'aid': 1, 'cid': 0, 'pick_code': '',
                   'source': '', 'format': 'json'}
-        r = self._s.get(url, params=params, headers=self._headers(), timeout=self.timeout)
-        items = (r.json() or {}).get('data') or []
+        try:
+            r = self._s.get(url, params=params, headers=self._headers(), timeout=self.timeout)
+            payload = r.json() or {}
+        except Exception:
+            return ''
+        err = payload.get('error') or payload.get('msg') or ''
+        if self._is_risk(err):
+            self._enter_cooldown()
+            return ''
+        data = payload.get('data') or []
+        if isinstance(data, dict):
+            data = data.get('files') or data.get('list') or []
+        items = data
         target = _p115_text(exact_name)
         base = _p115_basename(target).lower() if target else ''
         for it in items:
@@ -798,7 +860,10 @@ class P115(object):
             return self._error('115 下载链接解码失败：%s' % e)
         real = _pick_url_by_pickcode(decoded, pickcode) or _find_url_deep(decoded)
         if not real:
-            return self._error('115 未返回直链：%s' % (_find_msg_deep(decoded) or '可能触发风控或需要会员'))
+            msg = _find_msg_deep(decoded) or '可能触发风控或需要会员'
+            if self._is_risk(msg):
+                self._enter_cooldown()
+            return self._error('115 未返回直链：%s' % msg)
         self._cache.set(key, real, P115_CACHE_TTL)
         return self._play_result(real)
 
@@ -806,36 +871,50 @@ class P115(object):
         if not self.enabled:
             return self._error('115 Cookie 未配置或 requests 不可用')
         tkey = 'tr|%s::%s' % (share_id, fid)
+        cd = self._cooldown_left()
+        if cd > 0:
+            return self._error('115 触发风控保护，请 %d 秒后重试' % int(cd + 0.5))
+        # 短缓存"转存中"，避免客户端连点造成重复转存 + 重复搜索
+        if self._cache.get('tr|pending|%s::%s' % (share_id, fid)):
+            return self._error('115 转存中，请 8 秒后重试')
         pc = self._cache.get(tkey)
         if not pc:
             cid = self._get_save_cid()
             if not cid:
                 return self._error('无法获取/创建 115 保存目录：%s' % self.save_dir_name)
-            ok, err = self._do_receive(share_id, pwd, fid, cid)
+            ok, err, pc = self._do_receive(share_id, pwd, fid, cid)
             if not ok and ('目录' in err or 'cid' in err.lower() or '不存在' in err or '无权' in err):
                 cid2 = self._get_save_cid(force=True)
                 if cid2 and cid2 != cid:
-                    ok, err = self._do_receive(share_id, pwd, fid, cid2)
+                    ok, err, pc = self._do_receive(share_id, pwd, fid, cid2)
+                    if ok:
+                        cid = cid2
             if not ok:
+                if self._is_risk(err):
+                    self._enter_cooldown()
                 return self._error('115 转存失败：%s' % err)
-            deadline = time.time() + P115_TRANSFER_TIMEOUT
-            kw = _guess_keyword(name) or fid
-            interval = 0.6
-            while time.time() < deadline:
-                try:
-                    pc = self._search_my_files(kw, name)
-                except Exception:
-                    pc = ''
-                if pc:
-                    break
-                time.sleep(interval)
-                interval = min(interval * 1.5, 3.0)
+            # 转存接口若直接返回 pickcode 就免搜索；否则先查保存目录（低频），搜索仅作兜底
             if not pc:
+                pc = self._list_saved_file(cid, name)
+            if not pc:
+                kw = _guess_keyword(name) or fid
+                deadline = time.time() + min(P115_TRANSFER_TIMEOUT, 12)
+                interval = 2.0
+                tries = 0
+                while time.time() < deadline and tries < 4:
+                    pc = self._search_my_files(kw, name)
+                    if pc or self._cooldown_left() > 0:
+                        break
+                    tries += 1
+                    time.sleep(interval)
+                    interval = min(interval * 1.5, 4.0)
+            if not pc:
+                self._cache.set('tr|pending|%s::%s' % (share_id, fid), 1, 8)
                 return {'parse': 0, 'jx': 0, 'playUrl': '', 'url': '',
                         'header': {'User-Agent': P115_WEB_UA,
                                    'Referer': 'https://115.com/',
                                    'Cookie': self.cookie},
-                        'msg': '115 转存中，请 5 秒后重试'}
+                        'msg': '115 转存中，请 8 秒后重试'}
             self._cache.set(tkey, pc, P115_CACHE_TTL)
         return self._resolve_pickcode(pc)
 
@@ -954,7 +1033,7 @@ class Share115DB(object):
                     raw = gzip.decompress(raw)
                 if not raw.startswith(b'C\t'):
                     raise RuntimeError('索引格式不正确')
-                lines = raw.split(b'\n')
+                lines = [ln.rstrip(b'\r') for ln in raw.split(b'\n')]
                 codes = []
                 for ln in lines:
                     if ln.startswith(b'C\t'):
@@ -1068,8 +1147,8 @@ class Spider(Spider):
         self.timeout = 15
         self.session = None
         self._cursors = {}
+        self._search_cursors = {}  # 搜索翻页游标：{关键词: {页码: before_msg_id}}
         self._cache = {}
-        self._detail_cache = {}
         self._lock = threading.Lock()
         self.cookie_115 = ''
         self.save_dir_name = '最近接收'
@@ -1090,7 +1169,7 @@ class Spider(Spider):
             except Exception:
                 ext = {}
         try:
-            self.timeout = int(ext.get('timeout') or 15)
+            self.timeout = max(5, min(int(ext.get('timeout') or 15), 60))
         except Exception:
             self.timeout = 15
 
@@ -1667,6 +1746,7 @@ class Spider(Spider):
                 return None
 
         def direct():
+            s = None
             try:
                 s = requests.Session()
                 s.trust_env = False
@@ -1674,6 +1754,12 @@ class Spider(Spider):
                 return r.content if r.status_code == 200 and r.content else None
             except Exception:
                 return None
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
 
         ex = ThreadPoolExecutor(max_workers=2)
         try:
@@ -1813,13 +1899,19 @@ class Spider(Spider):
             return {'list': [], 'page': page, 'pagecount': 1, 'limit': 0, 'total': 0}
 
         qkey = quote(key, safe='')
+        # t.me 搜索用 before=<消息ID> 翻页；游标只在本会话内保留
+        before = (self._search_cursors.get(key) or {}).get(page, '') if page > 1 else ''
+        if page > 1 and not before:
+            return {'list': [], 'page': page, 'pagecount': page, 'limit': 0, 'total': 0}
         results = {}
 
         def one(ch):
             cid = str(ch.get('type_id') or '')
             try:
-                html = self._get('%s/s/%s?q=%s' % (self.host, quote(cid, safe=''), qkey),
-                                 timeout=6, retries=0)
+                u = '%s/s/%s?q=%s' % (self.host, quote(cid, safe=''), qkey)
+                if before:
+                    u += '&before=%s' % before
+                html = self._get(u, timeout=6, retries=0)
                 return cid, self._parse_messages(html)
             except Exception:
                 return cid, []
@@ -1898,7 +1990,22 @@ class Spider(Spider):
                 'vod_remarks': '点开查看原因',
                 'vod_content': self.db115.error,
             })
-        return {'list': items, 'page': page, 'pagecount': page + 1 if items else page,
+        # 用本页最早的消息 ID 作为下一页游标；没有更早消息就不再提供下一页
+        ids = []
+        for msgs in results.values():
+            for m in msgs:
+                mid = str(m.get('mid') or '')
+                if '/' in mid:
+                    tail = mid.rsplit('/', 1)[-1]
+                    if tail.isdigit():
+                        ids.append(int(tail))
+        cmap = self._search_cursors.setdefault(key, {})
+        if ids:
+            cmap[page + 1] = str(min(ids))
+        else:
+            cmap.pop(page + 1, None)
+        return {'list': items, 'page': page,
+                'pagecount': page + 1 if cmap.get(page + 1) else page,
                 'limit': len(items), 'total': 999999}
 
     # ------------------------------------------------------------ 播放
@@ -1910,7 +2017,8 @@ class Spider(Spider):
             return result
         if url.startswith(('pan|', 'group|', 'detail|')):
             url = self._first_url(url)
-        if '$' in url:
+        # 只有当 $ 前面是线路名（不带协议头）时才剥离，避免误伤链接本身含 $ 的分享地址
+        if '$' in url and '://' not in url.split('$', 1)[0]:
             url = url.rsplit('$', 1)[-1].strip()
 
         # ---- 115 分享库：直连播放，绝不推送 ----
@@ -1967,11 +2075,11 @@ class Spider(Spider):
     def _first_url(self, raw):
         try:
             parts = raw.split('|')
-            if parts[0] == 'pan|':
+            if parts[0] == 'pan':
                 data = unpack_id(parts[1])
                 urls = data['g'][int(parts[2])][1]
                 return urls[int(parts[3])]
-            if parts[0] == 'group|':
+            if parts[0] == 'group':
                 data = unpack_id(parts[1])
                 urls = data['g'][int(parts[2])][1]
                 return urls[0] if urls else ''
