@@ -8,8 +8,7 @@
   1. 保留原 js 的会话层：多域自动切换 + POW 门禁 + 表单登录 + 会话缓存 + 并发登录去重；
   2. 保留原 js 的三级目录：影片入口(folder) -> 网盘分组(folder) -> 分享列表(folder) -> 分享详情(可播集)；
   3. 网盘列目录不再 require ../pan，改为内置 PanBridge：
-       有 pan_api（你自己的网盘桥 HTTP）  -> 走 HTTP 列目录/解析直链；
-       没有 pan_api                      -> 内置 夸克/UC/百度 匿名列目录（尽力），直链给不了就降级原链接；
+       内置 夸克/UC/百度 匿名列目录（尽力），直链给不了就降级原链接；
   4. 修「TV 端搜索卡死」：搜索只打 JSON 接口、单域尝试、总耗时预算、结果缓存、
      登录失败冷却，不再 6 个域 x 20 秒超时地顺序死等；SPA 页面兜底默认关闭（ext 可开）。
 
@@ -357,19 +356,15 @@ class PanCheck(object):
 
 
 class PanBridge(object):
-    """网盘列目录 / 直链解析。
+    """网盘列目录 / 直链解析（内置驱动）。
 
-    模式一（推荐）：ext.pan_api 指向你自己的网盘桥，两个接口：
-        GET {pan_api}/list?url=<分享链接>            -> {"dead":false,"files":[{"name","size","fid"}]}
-        GET {pan_api}/play?url=<分享链接>&fid=<fid>  -> {"url":"http...","header":{...},"parse":0}
-    模式二：不配 pan_api 时内置尽力列目录（夸克/UC 走分享匿名接口，百度走 share/list），
-            能列出文件名就在详情里出集；直链解析只有夸克/UC 且给了 pan_cookie 才尝试，
-            其余统一降级为「打开原链接」。
+    内置尽力列目录（夸克/UC 走分享匿名接口，百度走 share/list），
+    能列出文件名就在详情里出集；直链解析只有夸克/UC 且给了 pan_cookie 才尝试，
+    其余统一降级为「打开原链接」。
     """
 
     def __init__(self, spider):
         self.sp = spider
-        self.api = (spider.pan_api or "").rstrip("/")
         self.cookies = spider.pan_cookies or {}
         self.timeout = min(spider.timeout, 8)
         self.budget = 12          # 单个分享列目录的总耗时上限
@@ -388,8 +383,6 @@ class PanBridge(object):
 
     # ---------------------------------------------------------------- 基础
     def has_account(self, ptype):
-        if self.api:
-            return True
         return bool(self.cookies.get(ptype))
 
     def _cache_get(self, key):
@@ -417,7 +410,7 @@ class PanBridge(object):
             return value
         data = None
         try:
-            data = self._http_list(share_url) if self.api else self._builtin_list(share_url)
+            data = self._builtin_list(share_url)
         except Exception:
             data = None
         if data and data.get("files"):
@@ -426,44 +419,6 @@ class PanBridge(object):
             # 失败也记一小段时间，避免每次进详情都把每个死链重打一遍
             self._cache_set(key, {"dead": True, "files": []}, 120)
         return data
-
-    def _http_list(self, url):
-        resp = None
-        try:
-            resp = self._sess.get(self.api + "/list", params={"url": url}, timeout=self.timeout)
-            j = _safe_json(resp.text)
-        except Exception:
-            j = None
-        if j is None:
-            try:
-                resp = self._sess.post(self.api + "/list", json={"url": url}, timeout=self.timeout)
-                j = _safe_json(resp.text)
-            except Exception:
-                j = None
-        if not isinstance(j, dict):
-            return None
-        files = j.get("files")
-        if not isinstance(files, list):
-            data = j.get("data")
-            files = data.get("files") if isinstance(data, dict) else None
-        if not isinstance(files, list) or not files:
-            return None
-        out = []
-        for f in files:
-            if not isinstance(f, dict):
-                continue
-            name = f.get("name") or f.get("file_name") or f.get("filename")
-            if not name:
-                continue
-            try:
-                size = int(f.get("size") or 0)
-            except Exception:
-                size = 0
-            fid = f.get("fid") or f.get("file_id") or f.get("id") or ""
-            out.append({"name": str(name), "size": size, "fid": str(fid)})
-        if not out:
-            return None
-        return {"dead": bool(j.get("dead")), "files": out}
 
     def _init_drivers(self):
         """把内置的夸克 / UC / 百度 驱动挂上，cookie 来自 ext。
@@ -767,45 +722,13 @@ class PanBridge(object):
             return value
         out = None
         try:
-            if self.api:
-                out = self._http_play(share_url, fid)
-            else:
-                ptype, _ = detect_pan(share_url)
-                if ptype in ("quark", "uc", "baidu"):
-                    out = self._driver_play(share_url, fid, ptype)
+            ptype, _ = detect_pan(share_url)
+            if ptype in ("quark", "uc", "baidu"):
+                out = self._driver_play(share_url, fid, ptype)
         except Exception:
             out = None
         self._cache_set(key, out, 1800 if out else 120)
         return out
-
-    def _http_play(self, url, fid):
-        j = None
-        try:
-            r = self._sess.get(self.api + "/play", params={"url": url, "fid": fid or ""},
-                               timeout=self.timeout)
-            j = _safe_json(r.text)
-        except Exception:
-            j = None
-        if j is None:
-            try:
-                r = self._sess.post(self.api + "/play", json={"url": url, "fid": fid or ""},
-                                    timeout=self.timeout)
-                j = _safe_json(r.text)
-            except Exception:
-                j = None
-        if not isinstance(j, dict):
-            return None
-        u = j.get("url") or j.get("play_url") or ""
-        if not u:
-            return None
-        if str(u).startswith("push://"):
-            return {"parse": 0, "jx": 0, "url": u, "header": j.get("header") or {}}
-        return {
-            "parse": int(j.get("parse") or 0),
-            "jx": int(j.get("jx") or 0),
-            "url": u,
-            "header": j.get("header") or {},
-        }
 
 
 # =================================================================== 主类
@@ -848,7 +771,6 @@ class Spider(Spider):
         self.pwd = str(ext.get("password") or ext.get("pwd") or "")
         self.cookie = str(ext.get("cookie") or "").strip()
 
-        self.pan_api = str(ext.get("pan_api") or "").strip()
         self.pan_cookies = self._pan_cookies(ext)
         self.pancheck = PanCheck(ext.get("pancheck") or ext.get("pan_check") or "",
                                  timeout=ext.get("pancheck_timeout") or 6)
