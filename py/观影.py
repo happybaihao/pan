@@ -1505,6 +1505,12 @@ class Spider(Spider):
 
     def categoryContent(self, tid, pg, filter=None, extend=None):
         tid = str(tid or "")
+        # OK影视点 vod_tag=folder 的条目时走 categoryContent 而不是 detailContent。
+        # folder id（gfe~/gfp~/gfs~）必须按层级路由下钻，否则会被当成 "mv" 分类
+        # 重新请求影片列表，再包成 folder，形成「一直出文件夹」的死循环。
+        route = self._parse_route(tid)
+        if route:
+            return self._folder_as_category(tid, pg, route)
         try:
             page = max(1, int(pg))
         except Exception:
@@ -1550,6 +1556,32 @@ class Spider(Spider):
         res["total"] = (pages or page) * (len(items) or 20)
         res["list"] = self._entry_folders(items)
         return res
+
+    def _folder_as_category(self, tid, pg, route=None):
+        """OK影视把 folder 当分类打开时的层级路由：转给 detailContent 的三层处理。"""
+        try:
+            page = max(1, int(pg))
+        except Exception:
+            page = 1
+        route = route or self._parse_route(tid)
+        empty = {"page": page, "pagecount": 1, "limit": 0, "total": 0, "list": []}
+        if not route:
+            return empty
+        try:
+            dr, vid = (str(route.get("key") or "").split(":") + ["", ""])[:2]
+            if not dr or not vid:
+                return empty
+            if route["kind"] == "entry":
+                res = self._group_entry(dr, vid)
+            elif route["kind"] == "pan":
+                res = self._pan_share_page(dr, vid, route.get("pan") or "", page)
+            else:
+                res = self._share_detail(dr, vid, route.get("pan") or "",
+                                         route.get("url") or "")
+            return res
+        except Exception as e:
+            self._log("folder route %s err %s" % (tid[:40], e))
+            return empty
 
     def searchContent(self, key, quick=False, pg="1"):
         """搜索：只打 JSON 接口 + 单域 + 预算 + 缓存。原来那份会在 6 个域上逐个超时，
