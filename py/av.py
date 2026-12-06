@@ -6,13 +6,81 @@ import time
 import base64
 import struct
 import hashlib
+import threading
+
 from urllib.parse import quote, unquote
+
 
 try:
     import requests
 except ImportError:
     requests = None
 
+try:
+    import urllib.request
+    import urllib.error
+    from urllib.parse import urlencode
+    _HAS_URLIB = True
+except ImportError:
+    urllib = None
+    _HAS_URLIB = False
+
+    def urlencode(params, doseq=False):
+        return "&".join("%s=%s" % (k, v) for k, v in (params or {}).items())
+
+
+class _Resp(object):
+    """统一响应对象：让 requests 和 urllib 两条路返回同一个形状。"""
+
+    def __init__(self, status, headers, body):
+        self.status_code = status
+        self.headers = headers or {}
+        self.content = body or b""
+        if isinstance(self.content, str):
+            self.text = self.content
+            self.content = self.content.encode("utf-8")
+        else:
+            self.text = self.content.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _http(method, url, headers=None, params=None, data=None, timeout=15,
+          session=None, verify=False):
+    """统一 HTTP：requests 优先，缺失时回落 urllib。返回 _Resp。"""
+    if requests and session is not None:
+        try:
+            r = session.request(method.upper(), url, headers=headers,
+                                params=params, data=data,
+                                timeout=timeout, verify=verify)
+        except TypeError:
+            r = session.request(method.upper(), url, headers=headers,
+                                params=params, data=data, timeout=timeout)
+        return _Resp(r.status_code, dict(r.headers), r.content)
+
+    if not _HAS_URLIB:
+        raise RuntimeError("无可用网络模块")
+
+    full = url
+    if params:
+        full = full + ("&" if "?" in full else "?") + urlencode(params, doseq=True)
+    body = data
+    if isinstance(body, dict):
+        body = urlencode(body, doseq=True).encode("utf-8")
+    elif isinstance(body, str):
+        body = body.encode("utf-8")
+    req = urllib.request.Request(full, data=body, method=method.upper())
+    for k, v in (headers or {}).items():
+        if v is not None:
+            req.add_header(k, str(v))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _Resp(getattr(resp, "status", 200),
+                         dict(resp.headers.items()), resp.read())
+    except urllib.error.HTTPError as e:
+        return _Resp(e.code, dict(e.headers.items()) if e.headers else {},
+                     e.read() if hasattr(e, "read") else b"")
 
 API_PATH = "/video/my115"
 PAGE_SIZE = 115
@@ -82,6 +150,44 @@ PAN6_BROWSE_PREFIX = "pan6:"
 PAN6_FILE_PREFIX = "pan6f:"
 PAN6_DEFAULT_SAVE_PATH = "/最近接收"
 PAN6_INBOX_PATHS = ("/ss", "/最近接收", "/")
+
+# ==== 优化版新增：缓存 / 冷却参数 ====
+PAN6_SKIP_KEYWORDS = ("sample", "trailer", "preview", "预告", "预告片", "花絮")
+PAN6_DIR_TTL = 120.0          # 6盘目录缓存秒数
+PAN6_URL_TTL = 1800.0         # 6盘直链缓存秒数
+PAN6_TASK_LIST_TTL = 2.0      # 6盘离线任务列表缓存
+PAN6_FIND_PAGES = 4           # 找任务翻几页
+PAN6_FIND_PAGE_LIMIT = 50
+PAN6_LOGIN_FAIL_TTL = 30.0    # 6盘登录失败冷却
+PAN6_SUBMIT_COOLDOWN = 8.0    # 同一磁力重复提交冷却
+PAN6_DIR_LIMIT = 200          # 单层列目录条数（原写死 50）
+
+P115_TASK_LIST_TTL = 10.0     # 115 离线任务列表缓存
+P115_URL_TTL = 600.0          # 115 直链缓存
+P115_URL_FAIL_TTL = 30.0
+P115_SUBMIT_COOLDOWN = 8.0
+P115_FIND_PAGES = 3
+P115_FIND_PAGE_LIMIT = 30
+
+# ==== P2 体验优化：缓存 / 预取 / 搜索预算 ====
+JAV_CACHE_TTL = 600.0          # JAVDB 接口内存缓存（秒）
+JAV_PREFETCH_PAGES = 2         # 分类翻页时后台预取的后续页数
+JAV_PREFETCH_GAP = 1.0         # 同一分类预取最小间隔，防抖
+SEARCH_BUDGET = 12.0           # 完整搜索总预算（秒）
+QUICK_SEARCH_BUDGET = 4.0      # 快速搜索总预算（秒）
+P115_DIR_TTL = 60.0            # 115 目录缓存（秒）
+
+# ==== P2 预热 / 监控 / 本地搜索 ====
+PAN6_PREWARM_COUNT = 1         # 详情页自动预热的磁力条数
+PAN6_MONITOR_INTERVAL = 3.0    # 预热任务后台轮询间隔
+PAN6_MONITOR_MAX = 900.0       # 后台监控最长盯多久
+PAN6_SEARCH_TTL = 60.0         # 6盘本地搜索结果缓存
+PAN6_SEARCH_DEPTH = 2          # 6盘本地搜索递归深度
+PAN6_SEARCH_MAX_DIRS = 12      # 6盘本地搜索最多翻几个目录
+
+# ==== P3 图片中转 ====
+IMG_PROXY_PREFIX = "proxy://jvimg"
+IMG_CACHE_TTL = 86400
 
 JAVDB_API_BASE = "https://jdforrepam.com/api"
 JAVDB_IMG_BASE = "https://c0.jdbstatic.com"
@@ -656,6 +762,44 @@ class Spider:
         # info_hash -> 6盘文件路径 本地缓存
         self._cache_pan6_file = {}
 
+        # ==== 优化版状态：缓存 / 冷却 / 去重 ====
+        self.pan6_find_pages = PAN6_FIND_PAGES
+        self.pan6_dir_limit = PAN6_DIR_LIMIT
+        self._cache_pan6_url = {}      # 路径 -> {"url","expire"}
+        self._cache_pan6_dir = {}      # "path|limit" -> (ts, rows)
+        self._p6_task_list_tasks = []
+        self._p6_task_list_ts = 0.0
+        self._p6_login_fail_ts = 0.0
+        self._p6_login_fail_msg = ""
+        self._cache_115_tasks = {"ts": 0.0, "tasks": []}
+        self._cache_115_url = {}       # pickcode -> {"res","expire"}
+        self._cache_115_url_fail = {}  # pickcode -> {"ts","msg"}
+        self._offline_pending = {}     # info_hash -> 提交时间
+        self._offline_lock = threading.Lock()
+
+        # ==== P2/P3 状态：代理 / 缓存 / 预热 / 图片中转 ====
+        self.proxy = ""
+        self.proxy_media = True
+        self.proxy_115 = False
+        self.proxy_pan6 = False
+        self.pic_mode = "local" if not self.img_proxy else "ext"
+        self.jav_cache_ttl = JAV_CACHE_TTL
+        self.jav_prefetch = True
+        self.jav_prefetch_pages = JAV_PREFETCH_PAGES
+        self.pan6_prewarm = True
+        self.pan6_prewarm_count = PAN6_PREWARM_COUNT
+        self.pan6_search_depth = PAN6_SEARCH_DEPTH
+        self.search_budget = SEARCH_BUDGET
+        self.quick_search_budget = QUICK_SEARCH_BUDGET
+
+        self._cache_jav = {}            # key -> (ts, data)
+        self._prefetch_ts = {}          # key -> ts
+        self._cache_115_dir = {}        # "cid|page" -> (ts, data)
+        self._cache_p6_search = {}      # keyword -> (ts, rows)
+        self._p6_prewarm_pending = set()
+        self._p6_monitor_threads = set()
+        self._sess_img = None
+
         if requests:
             self.s = self.session = self.sess = requests.Session()
             self._sess_jav = requests.Session()
@@ -664,6 +808,15 @@ class Spider:
                 "User-Agent": self.ua,
                 "Accept": "application/json, text/plain, */*",
             })
+
+        # 6盘 / 115 默认不吃系统环境变量里的代理，保证直连
+        for _s in (self.s, self._sess_pan6):
+            try:
+                if _s is not None:
+                    _s.trust_env = False
+                    _s.proxies = {}
+            except Exception:
+                pass
 
     def getDependence(self):
         return []
@@ -738,6 +891,75 @@ class Spider:
             except Exception:
                 pass
 
+        if extend.get("pan6FindPages"):
+            try:
+                self.pan6_find_pages = max(1, min(10, int(extend["pan6FindPages"])))
+            except Exception:
+                pass
+        if extend.get("pan6DirLimit"):
+            try:
+                self.pan6_dir_limit = max(10, min(500, int(extend["pan6DirLimit"])))
+            except Exception:
+                pass
+
+        # ==== P2/P3 配置项 ====
+        px = _to_text(extend.get("proxy") or extend.get("httpProxy")
+                      or extend.get("proxyUrl") or extend.get("proxyServer"))
+        if px and "://" not in px:
+            px = "http://" + px
+        self.proxy = px
+        if "proxyMedia" in extend:
+            self.proxy_media = bool(extend["proxyMedia"])
+        if "proxy115" in extend:
+            self.proxy_115 = bool(extend["proxy115"])
+        if "proxyPan6" in extend:
+            self.proxy_pan6 = bool(extend["proxyPan6"])
+
+        pm = _to_text(extend.get("pic_mode") or extend.get("picMode")).lower()
+        if pm not in ("local", "origin", "ext"):
+            pm = "ext" if self.img_proxy else "local"
+        self.pic_mode = pm
+
+        if "javCacheTtl" in extend:
+            try:
+                self.jav_cache_ttl = max(0.0, float(extend["javCacheTtl"]))
+            except Exception:
+                pass
+        if "javPrefetch" in extend:
+            self.jav_prefetch = bool(extend["javPrefetch"])
+        if "javPrefetchPages" in extend:
+            try:
+                self.jav_prefetch_pages = max(0, min(5, int(extend["javPrefetchPages"])))
+            except Exception:
+                pass
+        if "pan6Prewarm" in extend:
+            self.pan6_prewarm = bool(extend["pan6Prewarm"])
+        if "pan6PrewarmCount" in extend:
+            try:
+                self.pan6_prewarm_count = max(0, min(5, int(extend["pan6PrewarmCount"])))
+            except Exception:
+                pass
+        if "pan6SearchDepth" in extend:
+            try:
+                self.pan6_search_depth = max(0, min(3, int(extend["pan6SearchDepth"])))
+            except Exception:
+                pass
+        if extend.get("searchBudget"):
+            try:
+                self.search_budget = max(3.0, min(30.0, float(extend["searchBudget"])))
+            except Exception:
+                pass
+        if extend.get("quickSearchBudget"):
+            try:
+                self.quick_search_budget = max(1.5, min(15.0, float(extend["quickSearchBudget"])))
+            except Exception:
+                pass
+
+        # 采集走代理；6盘 / 115 按开关（默认直连）
+        self._apply_proxy(self._sess_jav, enabled=True)
+        self._apply_proxy(self.s, enabled=self.proxy_115)
+        self._apply_proxy(self._sess_pan6, enabled=self.proxy_pan6)
+
     def homeContent(self, filter=None):
         classes = []
         if self.enable_javdb:
@@ -792,7 +1014,7 @@ class Spider:
                     "limit": PAGE_SIZE, "total": 0}
         out = []
         seen = set()
-        for c in self._p6_list_children(path):
+        for c in self._p6_list_children(path, self.pan6_dir_limit):
             name = c.get("name") or ""
             cpath = c.get("path") or ""
             if not name or not cpath:
@@ -835,11 +1057,21 @@ class Spider:
         elif tid and tid != "0":
             cid = str(tid)
 
-        try:
-            data = self._list_dir(cid, page)
-        except Exception:
-            return {"list": [], "page": page, "pagecount": 1,
-                    "limit": PAGE_SIZE, "total": 0}
+        ckey = "%s|%d" % (cid, page)
+        now = time.time()
+        hit = self._cache_115_dir.get(ckey)
+        if hit and now - hit[0] < P115_DIR_TTL:
+            data = hit[1]
+        else:
+            try:
+                data = self._list_dir(cid, page)
+            except Exception:
+                return {"list": [], "page": page, "pagecount": 1,
+                        "limit": PAGE_SIZE, "total": 0}
+            if isinstance(data, dict) and data.get("list"):
+                if len(self._cache_115_dir) > 100:
+                    self._cache_115_dir.clear()
+                self._cache_115_dir[ckey] = (now, data)
 
         raw = data.get("list") or []
         count = self._safe_int(data.get("count"), 0)
@@ -874,6 +1106,7 @@ class Spider:
             movies, has_more = self._jav_cat_page(tid, page, extend)
         except Exception:
             movies, has_more = [], False
+        self._jav_prefetch(tid, page, extend)
         return {
             "list": [self._jav_card(m) for m in movies],
             "page": page,
@@ -943,7 +1176,7 @@ class Spider:
                 "vod_content": "6盘未配置账号（%s）" % (self._pan6_login_error or "请配置 pan6User/pan6Pass"),
             }]}
         eps = []
-        for c in self._p6_list_children(path):
+        for c in self._p6_list_children(path, self.pan6_dir_limit):
             if c.get("is_dir") or not c.get("path"):
                 continue
             cname = c.get("name") or c.get("path")
@@ -996,6 +1229,12 @@ class Spider:
 
         magnet_items = [(i, g, (g.get("hash") or "").strip()) for i, g in enumerate(magnets)]
         magnet_items = [(i, g, h) for i, g, h in magnet_items if h]
+
+        if self.enable_offline_pan6 and magnet_items:
+            try:
+                self._p6_prewarm_async(magnet_items)
+            except Exception:
+                pass
 
         if self.enable_offline_pan6 and magnet_items:
             eps = []
@@ -1057,30 +1296,57 @@ class Spider:
             return {"list": [], "page": page, "pagecount": 1,
                     "limit": SEARCH_LIMIT, "total": 0}
 
-        out = []
+        budget = self.quick_search_budget if quick else self.search_budget
+        buckets = {}
+        lock = threading.Lock()
 
+        def _work(name, fn):
+            try:
+                rows = fn() or []
+            except Exception:
+                rows = []
+            if rows:
+                try:
+                    with lock:
+                        buckets[name] = rows
+                except Exception:
+                    pass
+
+        jobs = []
         if self.enable_115:
+            jobs.append(("115", lambda: self._search_115_rows(keyword, page)))
+        if self.enable_javdb:
+            jobs.append(("javdb", lambda: self._search_jav_rows(keyword, page)))
+        # 6盘全盘搜索比较重，只在完整搜索的第一页做
+        if self.enable_offline_pan6 and not quick and page == 1:
+            jobs.append(("pan6", lambda: self._p6_search_local(keyword, SEARCH_LIMIT)))
+
+        threads = []
+        for name, fn in jobs:
+            t = threading.Thread(target=_work, args=(name, fn), daemon=True)
+            t.start()
+            threads.append(t)
+
+        deadline = time.time() + max(1.0, budget)
+        for t in threads:
+            left = deadline - time.time()
+            if left <= 0:
+                break
             try:
-                data = self._search(keyword, page)
-                out.extend(_map_item(it) for it in (data.get("list") or []) if _is_video(it))
+                t.join(left)
             except Exception:
                 pass
 
-        if self.enable_javdb:
-            try:
-                d = self._jav_data("/v2/search", {
-                    "q": keyword, "page": page,
-                    "type": "movie", "limit": self.page_size,
-                })
-                out.extend(self._jav_card(m) for m in (d.get("movies") or []) if m.get("number"))
-            except Exception:
-                pass
+        out = []
+        with lock:
+            for name in ("115", "javdb", "pan6"):
+                out.extend(buckets.get(name) or [])
 
         seen = set()
         uniq = []
         for row in out:
             vid = row.get("vod_id")
-            if vid in seen:
+            if not vid or vid in seen:
                 continue
             seen.add(vid)
             uniq.append(row)
@@ -1092,6 +1358,17 @@ class Spider:
             "limit": SEARCH_LIMIT,
             "total": len(uniq),
         }
+
+    def _search_115_rows(self, keyword, page):
+        data = self._search(keyword, page)
+        return [_map_item(it) for it in (data.get("list") or []) if _is_video(it)]
+
+    def _search_jav_rows(self, keyword, page):
+        d = self._jav_data("/v2/search", {
+            "q": keyword, "page": page,
+            "type": "movie", "limit": self.page_size,
+        })
+        return [self._jav_card(m) for m in (d.get("movies") or []) if m.get("number")]
 
     def playerContent(self, flag, ids, vipFlags=None):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
@@ -1188,12 +1465,64 @@ class Spider:
                     "header": {}, "msg": "115 接口异常: %s" % e}
 
     def localProxy(self, param):
+        """图片中转：封面走服务器出去，壳子只连本机，绕开墙和防盗链。"""
         if isinstance(param, str):
             try:
                 param = json.loads(param)
             except Exception:
                 param = {}
-        return [404, "text/plain", b"Not Found", {}]
+        if not isinstance(param, dict):
+            param = {}
+
+        raw = _to_text(param.get("url") or param.get("u") or param.get("src"))
+        if raw and not raw.startswith("http"):
+            try:
+                pad = "=" * (-len(raw) % 4)
+                raw = base64.b64decode((raw + pad).encode("ascii")).decode("utf-8")
+            except Exception:
+                pass
+        if not raw.startswith("http"):
+            return [404, "text/plain", b"Not Found", {}]
+
+        try:
+            status, headers, body = self._fetch_bytes(raw)
+        except Exception as e:
+            return [502, "text/plain", ("fetch error: %s" % e)[:200].encode("utf-8"), {}]
+
+        if not body:
+            return [502, "text/plain", b"empty body", {}]
+
+        ctype = (headers.get("Content-Type") or headers.get("content-type")
+                 or "image/jpeg")
+        return [200, ctype, body, {
+            "Content-Type": ctype,
+            "Cache-Control": "max-age=%d" % IMG_CACHE_TTL,
+            "Access-Control-Allow-Origin": "*",
+        }]
+
+    def _fetch_bytes(self, url, timeout=15):
+        px = self.proxy if (self.proxy and self.proxy_media) else ""
+        headers = {
+            "User-Agent": self.ua,
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+            "Referer": "https://javdb.com/",
+        }
+        if requests:
+            if self._sess_img is None:
+                self._sess_img = requests.Session()
+            try:
+                if px:
+                    self._sess_img.trust_env = False
+                    self._sess_img.proxies = {"http": px, "https": px}
+                else:
+                    self._sess_img.trust_env = True
+                    self._sess_img.proxies = {}
+            except Exception:
+                pass
+            r = self._sess_img.get(url, headers=headers, timeout=timeout, verify=False)
+            return r.status_code, dict(r.headers), r.content
+        resp = _http("GET", url, headers=headers, timeout=timeout)
+        return resp.status_code, resp.headers, resp.content
 
     def manualVideoCheck(self):
         return False
@@ -1203,6 +1532,194 @@ class Spider:
 
     def action(self, action):
         return {}
+
+
+    # ================= P2/P3 新增方法 =================
+
+    def _apply_proxy(self, sess, enabled=True):
+        """给 session 设定代理策略。enabled=False 时强制直连（不吃环境变量）。"""
+        if sess is None:
+            return sess
+        try:
+            if enabled:
+                if self.proxy:
+                    sess.proxies = {"http": self.proxy, "https": self.proxy}
+                    sess.trust_env = False
+                else:
+                    # 没配 proxy 时保留系统/环境代理（TUN、全局代理都能生效）
+                    sess.proxies = {}
+                    sess.trust_env = True
+            else:
+                sess.proxies = {}
+                sess.trust_env = False
+        except Exception:
+            pass
+        return sess
+
+    def _jav_prefetch(self, tid, pg, extend):
+        """分类页翻到第 N 页后，后台把后面几页也拉回来放进缓存。"""
+        if not self.jav_prefetch or self.jav_prefetch_pages <= 0:
+            return
+        try:
+            key = "%s|%s" % (_to_text(tid),
+                             json.dumps(extend or {}, sort_keys=True, ensure_ascii=False))
+        except Exception:
+            key = _to_text(tid)
+        now = time.time()
+        if now - self._prefetch_ts.get(key, 0) < JAV_PREFETCH_GAP:
+            return
+        self._prefetch_ts[key] = now
+
+        pages = list(range(1, self.jav_prefetch_pages + 1))
+        base = self._safe_int(pg, 1)
+
+        def _run():
+            for step in pages:
+                try:
+                    self._jav_cat_page(tid, base + step, extend)
+                except Exception:
+                    break
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception:
+            pass
+
+    def _p6_prewarm_async(self, magnet_items):
+        """详情页一打开就在后台把前 N 个磁力提交到 6盘，完成时写进缓存。"""
+        if not self.pan6_prewarm or self.pan6_prewarm_count <= 0:
+            return
+        picks = []
+        for _i, _g, h in magnet_items:
+            if not h or h in self._cache_pan6_file or h in self._p6_prewarm_pending:
+                continue
+            picks.append((h, "magnet:?xt=urn:btih:%s" % h))
+            if len(picks) >= self.pan6_prewarm_count:
+                break
+        if not picks:
+            return
+
+        def _run():
+            try:
+                if not self._p6_ensure_login():
+                    return
+            except Exception:
+                return
+            for h, magnet in picks:
+                if h in self._cache_pan6_file:
+                    continue
+                self._p6_prewarm_pending.add(h)
+                try:
+                    task = self._p6_offline_find_task(h)
+                    if task is None:
+                        self._p6_offline_add(magnet)
+                        self._p6_invalidate_task_list()
+                    self._p6_monitor_async(h)
+                except Exception:
+                    pass
+                finally:
+                    self._p6_prewarm_pending.discard(h)
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception:
+            pass
+
+    def _p6_monitor_async(self, info_hash):
+        """后台盯离线任务，完成就把文件路径写进缓存，播放时直接命中。"""
+        if not info_hash or info_hash in self._p6_monitor_threads:
+            return
+        self._p6_monitor_threads.add(info_hash)
+
+        def _run():
+            deadline = time.time() + PAN6_MONITOR_MAX
+            try:
+                while time.time() < deadline:
+                    if info_hash in self._cache_pan6_file:
+                        return
+                    try:
+                        task = self._p6_offline_find_task(info_hash)
+                        if task:
+                            done, failed, _msg = self._p6_task_state(task)
+                            if failed:
+                                return
+                            if done:
+                                path = self._p6_resolve_task_file(task)
+                                if path:
+                                    self._cache_pan6_file[info_hash] = path
+                                return
+                    except Exception:
+                        pass
+                    time.sleep(PAN6_MONITOR_INTERVAL)
+            finally:
+                self._p6_monitor_threads.discard(info_hash)
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception:
+            self._p6_monitor_threads.discard(info_hash)
+
+    def _p6_search_local(self, keyword, limit=SEARCH_LIMIT):
+        """在自己 6盘里按文件名搜（广度有限、带缓存，不会把电视拖死）。"""
+        kw = _to_text(keyword).lower()
+        if not kw:
+            return []
+        try:
+            if not self._p6_ensure_login():
+                return []
+        except Exception:
+            return []
+
+        now = time.time()
+        hit = self._cache_p6_search.get(kw)
+        if hit and now - hit[0] < PAN6_SEARCH_TTL:
+            return list(hit[1])
+
+        roots = []
+        for r in (self.pan6_save_path, "/"):
+            r = _to_text(r) or "/"
+            if r not in roots:
+                roots.append(r)
+        depth = max(0, min(3, self.pan6_search_depth))
+
+        out = []
+        seen = set()
+        queue = [(r, 0) for r in roots]
+        visited = 0
+        while queue and len(out) < limit and visited < PAN6_SEARCH_MAX_DIRS:
+            path, d = queue.pop(0)
+            if path in seen:
+                continue
+            seen.add(path)
+            visited += 1
+            try:
+                children = self._p6_list_children(path, self.pan6_dir_limit)
+            except Exception:
+                continue
+            for c in children:
+                name = c.get("name") or ""
+                cpath = c.get("path") or ""
+                if not cpath:
+                    continue
+                if c.get("is_dir"):
+                    if d < depth and cpath not in seen:
+                        queue.append((cpath, d + 1))
+                    continue
+                if not self.isVideoFormat(name):
+                    continue
+                if kw not in name.lower():
+                    continue
+                out.append({
+                    "vod_id": "%s%s#%s" % (PAN6_FILE_PREFIX, c.get("identity") or "", cpath),
+                    "vod_name": name,
+                    "vod_pic": VIDEO_PIC,
+                    "vod_remarks": _format_size(c.get("size")),
+                    "ratio": 1.33,
+                })
+                if len(out) >= limit:
+                    break
+
+        if len(self._cache_p6_search) > 50:
+            self._cache_p6_search.clear()
+        self._cache_p6_search[kw] = (now, out)
+        return list(out)
 
     def destroy(self):
         return None
@@ -1228,8 +1745,6 @@ class Spider:
     def _list_dir(self, cid="0", page=1):
         if not self.cookie:
             raise RuntimeError("未检测到115 Cookie")
-        if not requests:
-            raise RuntimeError("requests 模块不可用")
         page = max(1, self._safe_int(page, 1))
         params = {
             "aid": 1,
@@ -1247,8 +1762,8 @@ class Spider:
             "source": "",
             "format": "json",
         }
-        r = self.s.get("https://webapi.115.com/files", params=params,
-                       headers=self._headers(), timeout=20)
+        r = _http("GET", "https://webapi.115.com/files", params=params,
+                  headers=self._headers(), timeout=20, session=self.s)
         data = _safe_json(r.text, {})
         if not data.get("state"):
             err_s = str(data.get("error") or data.get("message") or data.get("msg") or "接口状态异常")
@@ -1263,8 +1778,6 @@ class Spider:
     def _search(self, keyword, page=1):
         if not self.cookie:
             raise RuntimeError("未检测到115 Cookie")
-        if not requests:
-            raise RuntimeError("requests 模块不可用")
         page = max(1, self._safe_int(page, 1))
         params = {
             "search_value": keyword,
@@ -1281,8 +1794,8 @@ class Spider:
         headers = dict(SEARCH_HEADERS)
         if self.cookie:
             headers["Cookie"] = self.cookie
-        r = self.s.get("https://webapi.115.com/files/search", params=params,
-                       headers=headers, timeout=20)
+        r = _http("GET", "https://webapi.115.com/files/search", params=params,
+                  headers=headers, timeout=20, session=self.s)
         data = _safe_json(r.text, {})
         lst = data.get("data") if isinstance(data.get("data"), list) else []
         return {
@@ -1291,14 +1804,36 @@ class Spider:
             "limit": SEARCH_LIMIT,
         }
 
+
     def _resolve_pickcode(self, pickcode):
+        pickcode = _to_text(pickcode)
+        if not pickcode:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": "115 播放参数错误"}
+        now = time.time()
+        hit = self._cache_115_url.get(pickcode)
+        if hit and hit.get("res") and now < hit.get("expire", 0):
+            return dict(hit["res"])
+        fail = self._cache_115_url_fail.get(pickcode)
+        if fail and now - fail.get("ts", 0) < P115_URL_FAIL_TTL:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": fail.get("msg") or "115 取链失败"}
+        res = self._resolve_pickcode_raw(pickcode)
+        if res.get("url"):
+            if len(self._cache_115_url) > 200:
+                self._cache_115_url.clear()
+            self._cache_115_url[pickcode] = {
+                "res": dict(res), "expire": now + P115_URL_TTL}
+            self._cache_115_url_fail.pop(pickcode, None)
+        else:
+            self._cache_115_url_fail[pickcode] = {
+                "ts": now, "msg": res.get("msg") or ""}
+        return res
+
+    def _resolve_pickcode_raw(self, pickcode):
         if not self.cookie:
             return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
                     "header": {}, "msg": "未检测到115 Cookie"}
-        if not requests:
-            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
-                    "header": {}, "msg": "requests 模块不可用"}
-
         body = _build_downurl_body({"pickcode": pickcode})
         url = "https://proapi.115.com/app/chrome/downurl?t=%d" % int(time.time())
         headers = {
@@ -1309,7 +1844,7 @@ class Spider:
             "Referer": "https://115.com/",
             "Origin": "https://115.com",
         }
-        r = self.s.post(url, data=body, headers=headers, timeout=20)
+        r = _http("POST", url, data=body, headers=headers, timeout=20, session=self.s)
 
         try:
             decoded = _decode_downurl_response(r.text)
@@ -1370,8 +1905,8 @@ class Spider:
             "wp_save_path": self.offline_save_path,
             "appVer": self.offline_app_ver,
         }
-        r = self.s.post(OFFLINE_ADD_API, data=data, headers=self._offline_headers(),
-                        timeout=self.offline_timeout, verify=False)
+        r = _http("POST", OFFLINE_ADD_API, data=data, headers=self._offline_headers(),
+                  timeout=self.offline_timeout, session=self.s)
         try:
             return r.json()
         except Exception:
@@ -1382,69 +1917,104 @@ class Spider:
             "page": page,
             "appVer": self.offline_app_ver,
         }
-        r = self.s.post(OFFLINE_LIST_API, data=data, headers=self._offline_headers(),
-                        timeout=self.offline_timeout, verify=False)
+        r = _http("POST", OFFLINE_LIST_API, data=data, headers=self._offline_headers(),
+                  timeout=self.offline_timeout, session=self.s)
         try:
             return r.json()
         except Exception:
             return {}
 
-    def _offline_find_task(self, info_hash):
-        for page in (1, 2):
+
+    def _cached_115_tasks(self):
+        now = time.time()
+        cache = self._cache_115_tasks
+        if cache.get("ts") and now - cache["ts"] < P115_TASK_LIST_TTL:
+            return cache.get("tasks") or []
+        tasks = []
+        for page in range(1, P115_FIND_PAGES + 1):
             try:
                 res = self._offline_list(page)
             except Exception:
-                return None
-            tasks = res.get("tasks") or res.get("list") or []
-            if not tasks:
                 break
-            for t in tasks:
-                h = (t.get("info_hash") or t.get("hash") or "").lower()
-                if h and h == info_hash.lower():
-                    return t
+            rows = res.get("tasks") or res.get("list") or []
+            if not rows:
+                break
+            tasks.extend(rows)
+            if len(rows) < P115_FIND_PAGE_LIMIT:
+                break
+        cache["ts"] = now
+        cache["tasks"] = tasks
+        return tasks
+
+    def _offline_find_task(self, info_hash):
+        info_hash = _to_text(info_hash).lower()
+        if not info_hash:
+            return None
+        try:
+            tasks = self._cached_115_tasks()
+        except Exception:
+            return None
+        for t in tasks:
+            h = _to_text(t.get("info_hash") or t.get("hash")).lower()
+            if h and h == info_hash:
+                return t
         return None
 
-    def _offline_task_state(self, task):
+    def _offline_task_detail(self, task):
+        """返回 (done, failed, percent, msg, pick_code)。"""
         if not task:
-            return False, False, "任务未找到"
+            return False, False, 0, "任务未找到", ""
         status = task.get("status")
         if status is None:
             status = task.get("stat")
-        try:
-            status = int(status)
-        except Exception:
-            status = -1
+        status = self._safe_int(status, -1)
+        pct = self._safe_int(task.get("percentDone"), 0)
+        if not pct:
+            try:
+                pct = int(float(task.get("percent") or 0))
+            except Exception:
+                pct = 0
+        name = _to_text(task.get("name") or task.get("file_name"))
+        pick_code = _to_text(task.get("pick_code") or task.get("pickcode")
+                             or task.get("pc"))
+        msg = _to_text(task.get("status_text") or task.get("display_status"))
+        if status == 2 or pct >= 100:
+            return True, False, 100, name or "完成", pick_code
+        if status in (3, 4) or status < 0:
+            return (False, True, pct,
+                    msg or _to_text(task.get("error") or task.get("message"))
+                    or "115离线失败", "")
+        return False, False, pct, name or ("下载中 %d%%" % pct), ""
 
-        percent = task.get("percent")
-        try:
-            percent = float(percent)
-        except Exception:
-            percent = 0.0
-
-        name = task.get("name") or task.get("file_name") or ""
-        if status == 2 or percent >= 100:
-            return True, False, name
-        if status in (3, 4, -1):
-            return False, True, task.get("error") or task.get("message") or "离线任务失败"
-        return False, False, name
+    def _offline_task_state(self, task):
+        done, failed, _pct, msg, _pc = self._offline_task_detail(task)
+        return done, failed, msg
 
     def _offline_wait_done(self, info_hash, timeout=OFFLINE_POLL_TIMEOUT):
         deadline = time.time() + timeout
-        last_name = ""
+        last = ""
         while time.time() < deadline:
             try:
+                self._cache_115_tasks["ts"] = 0.0
                 task = self._offline_find_task(info_hash)
             except Exception:
                 task = None
-            done, failed, msg = self._offline_task_state(task)
+            done, failed, _pct, msg, pick_code = self._offline_task_detail(task)
             if done:
-                return True, msg or last_name
+                return True, msg or last, pick_code
             if failed:
-                return False, msg
+                return False, msg, ""
             if msg:
-                last_name = msg
+                last = msg
             time.sleep(OFFLINE_POLL_INTERVAL)
-        return False, last_name
+        try:
+            task = self._offline_find_task(info_hash)
+        except Exception:
+            task = None
+        done, _failed, _pct, msg, pick_code = self._offline_task_detail(task)
+        if done:
+            return True, msg or last, pick_code
+        return False, last, ""
 
     @staticmethod
     def _guess_keyword_from_name(name):
@@ -1463,32 +2033,59 @@ class Spider:
 
         return base[:40]
 
-    def _find_pickcode_by_name(self, name, retries=3, interval=1):
-        keyword = self._guess_keyword_from_name(name)
-        if not keyword:
+
+    @staticmethod
+    def _clean_name(name):
+        base = _to_text(name)
+        base = re.sub(r"\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）", " ", base)
+        base = os.path.splitext(base)[0]
+        base = re.sub(r"(2160p|1080p|720p|480p|4k|8k|hdr|bluray|blu-?ray|"
+                      r"web-?dl|remux|x26[45]|h\.?26[45]|hevc|aac|dts|10bit)",
+                      " ", base, flags=re.I)
+        base = base.replace("_", " ").replace(".", " ").replace("-", " ")
+        return re.sub(r"\s+", " ", base).strip()
+
+    def _find_pickcode_by_name(self, name, retries=2, interval=0.5):
+        """兜底：按片名在 115 网盘里搜 pickcode（只在任务里没给 pick_code 时用）。"""
+        keywords = []
+        for kw in (self._guess_keyword_from_name(name), self._clean_name(name)[:40]):
+            kw = _to_text(kw)
+            if kw and kw not in keywords:
+                keywords.append(kw)
+        if not keywords:
             return ""
-        for _ in range(retries):
-            try:
-                data = self._search(keyword, 1)
-            except Exception:
-                data = {}
-            for it in (data.get("list") or []):
-                if not _is_video(it):
-                    continue
-                pc = it.get("pc") or it.get("pick_code") or it.get("pickcode")
-                if pc:
-                    return pc
-            time.sleep(interval)
-        return ""
+        stem = self._clean_name(name).lower()
+        first_hit = ""
+        for kw in keywords:
+            for _ in range(max(1, retries)):
+                try:
+                    data = self._search(kw, 1)
+                except Exception:
+                    data = {}
+                for it in (data.get("list") or []):
+                    if not _is_video(it):
+                        continue
+                    pc = it.get("pc") or it.get("pick_code") or it.get("pickcode")
+                    if not pc:
+                        continue
+                    cname = self._clean_name(it.get("n") or it.get("name") or "").lower()
+                    if stem and cname and (cname == stem
+                                           or stem.startswith(cname)
+                                           or cname.startswith(stem)):
+                        return pc
+                    if not first_hit:
+                        first_hit = pc
+                time.sleep(interval)
+        return first_hit
+
 
     def _submit_offline_115(self, magnet):
-        """提交/解析 115 离线。
+        """提交/解析 115 离线（优化版）。
 
-        顺序：
-          0) 本地 pickcode 缓存命中 -> 直接播
-          1) （av.py 磁力无 dn，跳过按名搜网盘）
-          2) 按 info_hash 查离线任务 -> 已完成则播
-          3) 提交离线；提交失败也兜底再搜一次网盘
+        和旧版的区别：
+          * 播放直接用离线任务返回的 pick_code，不再「等完成 → 按片名去网盘里搜」
+          * 正确读 percentDone，下载中会显示进度并直接返回，不重复提交
+          * 任务列表 / 直链都有缓存，同一磁力 8 秒内只提交一次
         """
         if not self.cookie:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1502,7 +2099,6 @@ class Spider:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "无法从磁力中解析 info_hash"}
 
-        # 0) 本地缓存命中
         cached = self._cache_pickcode.get(info_hash)
         if cached:
             res = self._resolve_pickcode(cached)
@@ -1510,72 +2106,85 @@ class Spider:
                 return res
             self._cache_pickcode.pop(info_hash, None)
 
-        name_hint = ""
-
-        # 2) 再看离线任务里是否已完成
         task = None
         try:
             task = self._offline_find_task(info_hash)
         except Exception:
             task = None
         if task:
-            done, failed, name_or_msg = self._offline_task_state(task)
-            if name_or_msg:
-                name_hint = name_or_msg
-            if done:
-                pickcode = self._find_pickcode_by_name(name_or_msg, retries=3, interval=1)
-                if pickcode:
-                    self._cache_pickcode[info_hash] = pickcode
-                    return self._resolve_pickcode(pickcode)
+            done, failed, _pct, msg, pick_code = self._offline_task_detail(task)
+            if failed:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "115离线任务失败：%s" % msg}
+            if done and pick_code:
+                self._cache_pickcode[info_hash] = pick_code
+                return self._resolve_pickcode(pick_code)
+            if not done and msg:
+                now = time.time()
+                last = self._offline_pending.get(info_hash, 0)
+                if last and now - last < P115_SUBMIT_COOLDOWN:
+                    return {"parse": 0, "jx": 0, "url": "", "header": {},
+                            "msg": "115离线下载中（%s），稍后再点一次即可" % msg}
 
-        # 3) 才真正提交离线
+        now = time.time()
+        with self._offline_lock:
+            last = self._offline_pending.get(info_hash, 0)
+            if last and now - last < P115_SUBMIT_COOLDOWN:
+                busy = True
+            else:
+                self._offline_pending[info_hash] = now
+                busy = False
+        if busy:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "刚提交过115离线，请稍后重试"}
+
         try:
             res = self._offline_add(magnet)
         except Exception as e:
+            with self._offline_lock:
+                self._offline_pending.pop(info_hash, None)
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "提交离线失败：%s" % e}
 
         if not res.get("state"):
             msg = str(res.get("message") or res.get("error") or "提交失败")
-            # 提交失败也兜底搜网盘
-            if name_hint:
-                pickcode = self._find_pickcode_by_name(name_hint, retries=3, interval=1)
-                if pickcode:
-                    self._cache_pickcode[info_hash] = pickcode
-                    return self._resolve_pickcode(pickcode)
             if "已存在" not in msg and "重复" not in msg:
+                with self._offline_lock:
+                    self._offline_pending.pop(info_hash, None)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "115离线提交失败：%s" % msg}
 
-        # 提交后，用任务名再搜一次
+        try:
+            self._cache_115_tasks["ts"] = 0.0
+        except Exception:
+            pass
+
+        done, wait_msg, pick_code = self._offline_wait_done(info_hash)
+        if done and pick_code:
+            self._cache_pickcode[info_hash] = pick_code
+            return self._resolve_pickcode(pick_code)
+
+        # 任务里没给 pick_code 才按名字兜底
+        name_hint = wait_msg
         if not name_hint:
             try:
                 task = self._offline_find_task(info_hash)
-                if task:
-                    name_hint = task.get("name") or task.get("file_name") or ""
             except Exception:
-                pass
+                task = None
+            if task:
+                name_hint = _to_text(task.get("name") or task.get("file_name"))
+        if name_hint and done:
+            pc = self._find_pickcode_by_name(name_hint)
+            if pc:
+                self._cache_pickcode[info_hash] = pc
+                return self._resolve_pickcode(pc)
 
-        if name_hint:
-            pickcode = self._find_pickcode_by_name(name_hint, retries=1, interval=0)
-            if pickcode:
-                self._cache_pickcode[info_hash] = pickcode
-                return self._resolve_pickcode(pickcode)
-
-        done, name_or_msg = self._offline_wait_done(info_hash)
-
-        if not done:
+        if done:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "已提交115离线，正在下载中（%s），请稍后重试"
-                           % (name_or_msg or "等待完成")}
-
-        pickcode = self._find_pickcode_by_name(name_or_msg or name_hint, retries=3, interval=1)
-        if not pickcode:
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "离线已完成，但115网盘里还没搜到文件，请稍后重试"}
-
-        self._cache_pickcode[info_hash] = pickcode
-        return self._resolve_pickcode(pickcode)
+                    "msg": "115离线已完成，但任务没返回 pick_code，请稍后再点一次"}
+        return {"parse": 0, "jx": 0, "url": "", "header": {},
+                "msg": "已提交115离线，正在下载中（%s），请稍后重试"
+                       % (wait_msg or "等待完成")}
 
     # ============ 6盘离线 ============
 
@@ -1588,10 +2197,14 @@ class Spider:
         return hashlib.md5((r + PAN6_APP_SEC).encode("utf-8")).hexdigest()
 
     def _p6_grpc(self, method, msg, token=None, attempts=2, timeout=15):
-        if self._sess_pan6 is None:
-            if not requests:
-                return None, "requests 模块不可用"
+        if self._sess_pan6 is None and requests:
             self._sess_pan6 = requests.Session()
+            try:
+                self._sess_pan6.trust_env = False
+                self._sess_pan6.proxies = {}
+            except Exception:
+                pass
+            self._apply_proxy(self._sess_pan6, enabled=self.proxy_pan6)
         path = "/" + str(method or "").lstrip("/")
         tok = token if token is not None else (self.pan6_token or "")
         ts = str(int(time.time() * 1000))
@@ -1609,8 +2222,9 @@ class Spider:
         last = None
         for i in range(max(1, attempts)):
             try:
-                r = self._sess_pan6.post(PAN6_API_BASE + path, headers=headers,
-                                         data=_p6_frame(msg), timeout=timeout)
+                r = _http("POST", PAN6_API_BASE + path, headers=headers,
+                          data=_p6_frame(msg), timeout=timeout,
+                          session=self._sess_pan6)
                 body, trailers = _p6_parse_grpc_web(r.content or b"")
                 status = (trailers.get("grpc-status")
                           or r.headers.get("grpc-status")
@@ -1694,14 +2308,24 @@ class Spider:
             self.pan6_refresh = rt
         return bool(self.pan6_token)
 
+
     def _p6_ensure_login(self):
         if self.pan6_token:
             return True
+        now = time.time()
+        if self._p6_login_fail_ts and now - self._p6_login_fail_ts < PAN6_LOGIN_FAIL_TTL:
+            self._pan6_login_error = self._p6_login_fail_msg or self._pan6_login_error
+            return False
         if self.pan6_user and self.pan6_pass:
             ok, err = self._p6_login()
             if ok:
+                self._p6_login_fail_ts = 0.0
+                self._p6_login_fail_msg = ""
+                self._pan6_login_error = ""
                 return True
             self._pan6_login_error = err or "登录失败"
+            self._p6_login_fail_ts = now
+            self._p6_login_fail_msg = self._pan6_login_error
         return False
 
     def _p6_offline_add(self, magnet):
@@ -1715,9 +2339,10 @@ class Spider:
             return None, err
         return data or {}, ""
 
+
     def _p6_offline_list(self, page=1, limit=20):
         scan = b""
-        scan += _p6_enc_i64(2, limit)
+        scan += _p6_enc_i64(2, max(1, int(limit or 20)))
         scan += _p6_enc_i32(4, max(1, int(page or 1)))
         data, err = self._p6_grpc("/v6.services.pub.PubOfflineTask/List",
                                   _p6_enc_msg(3, scan), attempts=2, timeout=12)
@@ -1725,18 +2350,48 @@ class Spider:
             return [], err or "离线列表失败"
         return _p6_as_msgs(data.get(1) if isinstance(data, dict) else None), ""
 
-    def _p6_offline_find_task(self, info_hash):
-        for page in (1, 2):
-            tasks, err = self._p6_offline_list(page)
-            if err or not tasks:
+    def _p6_cached_task_list(self):
+        now = time.time()
+        if self._p6_task_list_ts and now - self._p6_task_list_ts < PAN6_TASK_LIST_TTL:
+            return self._p6_task_list_tasks
+        tasks = []
+        for page in range(1, max(1, int(self.pan6_find_pages)) + 1):
+            try:
+                rows, err = self._p6_offline_list(page, PAN6_FIND_PAGE_LIMIT)
+            except Exception:
                 break
-            for tb in tasks:
-                t = _p6_dec_fields(tb)
-                url = _p6_as_str(t.get(8)).lower()
-                h = self._magnet_hash(url)
-                if h and h == info_hash.lower():
-                    return t
+            if err or not rows:
+                break
+            tasks.extend(rows)
+            if len(rows) < PAN6_FIND_PAGE_LIMIT:
+                break
+        self._p6_task_list_tasks = tasks
+        self._p6_task_list_ts = now
+        return tasks
+
+    def _p6_invalidate_task_list(self):
+        self._p6_task_list_ts = 0.0
+        self._p6_task_list_tasks = []
+
+
+    def _p6_offline_find_task(self, info_hash):
+        info_hash = _to_text(info_hash).lower()
+        if not info_hash:
+            return None
+        try:
+            tasks = self._p6_cached_task_list()
+        except Exception:
+            return None
+        for tb in tasks:
+            try:
+                t = tb if isinstance(tb, dict) else _p6_dec_fields(tb)
+            except Exception:
+                continue
+            h = self._magnet_hash(_p6_as_str(t.get(8)))
+            if h and h == info_hash:
+                return t
         return None
+
 
     @staticmethod
     def _p6_task_state(task):
@@ -1753,16 +2408,27 @@ class Spider:
             progress = 0.0
         if code or msg:
             return False, True, msg or ("离线任务失败 code=%d" % code)
-        if file or status >= 1000:
+        if file or status >= 1000 or progress >= 100:
             return True, False, name or file
-        if status in (0, 1, 2, 10) or status < 0 or progress < 100:
-            if progress > 0:
-                return False, False, "%s %d%%" % (name or "下载中", int(progress))
-            return False, False, name or "下载中"
-        return False, False, name or "等待完成"
+        if progress > 0:
+            return False, False, "%s %d%%" % (name or "下载中", int(progress))
+        return False, False, name or "下载中"
+
+
+    @staticmethod
+    def _name_stem(name):
+        s = _to_text(name).lower()
+        s = os.path.splitext(s)[0]
+        for ch in "[]()（）【】._- ":
+            s = s.replace(ch, "")
+        return s
 
     def _p6_resolve_task_file(self, task):
-        """已完成任务的 file 字段常为空，按任务名在保存目录下解析实际路径。"""
+        """已完成任务的 file 字段常为空，按任务名在保存目录下解析实际路径。
+
+        优化版：支持片名规范化匹配（忽略扩展名/括号/画质标签），
+        并用带缓存的目录列表递归找一层，避免「50 条上限」和「名字差一个字」的问题。
+        """
         file = _p6_as_str(task.get(6))
         if file:
             return file
@@ -1775,16 +2441,35 @@ class Spider:
         for b in PAN6_INBOX_PATHS:
             if b not in bases:
                 bases.append(b)
+
+        stem = self._name_stem(name)
         for _attempt in range(3):
             for base in bases:
                 base = base.rstrip("/") or ""
                 info = self._p6_file_info(base + "/" + name)
-                if info:
-                    return info.get("path") or (base + "/" + name)
-            for base in bases:
-                for c in self._p6_list_children(base or "/"):
-                    if (c.get("name") or "") == name:
-                        return c.get("path") or ""
+                if info and not info.get("is_dir") and info.get("path"):
+                    return info.get("path")
+                for c in self._p6_list_children(base or "/", self.pan6_dir_limit):
+                    cname = c.get("name") or ""
+                    cpath = c.get("path") or ""
+                    if not cpath or c.get("is_dir"):
+                        continue
+                    if cname == name:
+                        return cpath
+                    if stem and self._name_stem(cname) == stem:
+                        return cpath
+                for d in self._p6_list_children(base or "/", self.pan6_dir_limit):
+                    if not d.get("is_dir") or not d.get("path"):
+                        continue
+                    for c in self._p6_list_children(d["path"], self.pan6_dir_limit):
+                        cname = c.get("name") or ""
+                        cpath = c.get("path") or ""
+                        if not cpath or c.get("is_dir"):
+                            continue
+                        if cname == name:
+                            return cpath
+                        if stem and self._name_stem(cname) == stem:
+                            return cpath
             time.sleep(1)
         return ""
 
@@ -1821,7 +2506,18 @@ class Spider:
             "size": _p6_as_int(f.get(7)),
         }
 
+
     def _p6_list_children(self, path, limit=50):
+        path = _to_text(path) or "/"
+        try:
+            limit = max(50, min(int(limit or 0), self.pan6_dir_limit))
+        except Exception:
+            limit = self.pan6_dir_limit
+        ckey = "%s|%d" % (path, limit)
+        now = time.time()
+        hit = self._cache_pan6_dir.get(ckey)
+        if hit and now - hit[0] < PAN6_DIR_TTL:
+            return list(hit[1])
         parent = _p6_enc_str(5, path)
         scan = _p6_enc_i64(2, limit)
         scan += _p6_enc_msg(3, _p6_enc_str(1, "update") + _p6_enc_str(2, "false"))
@@ -1840,7 +2536,11 @@ class Spider:
                 "is_dir": bool(_p6_as_int(f.get(13))),
                 "size": _p6_as_int(f.get(7)),
             })
-        return out
+        if len(self._cache_pan6_dir) > 300:
+            self._cache_pan6_dir.clear()
+        self._cache_pan6_dir[ckey] = (now, out)
+        return list(out)
+
 
     def _p6_pick_video(self, path):
         info = self._p6_file_info(path)
@@ -1848,17 +2548,22 @@ class Spider:
             return None
         if not info["is_dir"]:
             return info
-        children = [c for c in self._p6_list_children(info["path"])
+        children = [c for c in self._p6_list_children(info["path"], self.pan6_dir_limit)
                     if not c["is_dir"] and c["path"]]
         vids = [c for c in children
                 if self.isVideoFormat(c["name"] or c["path"])]
+        filtered = [c for c in vids
+                    if not any(k in (c["name"] or "").lower()
+                               for k in PAN6_SKIP_KEYWORDS)]
+        if filtered:
+            vids = filtered
         if not vids:
             vids = children
         if not vids:
-            sub_dirs = [c for c in self._p6_list_children(info["path"])
+            sub_dirs = [c for c in self._p6_list_children(info["path"], self.pan6_dir_limit)
                         if c["is_dir"] and c["path"]]
             for d in sub_dirs[:3]:
-                sub = [c for c in self._p6_list_children(d["path"])
+                sub = [c for c in self._p6_list_children(d["path"], self.pan6_dir_limit)
                        if not c["is_dir"] and c["path"]
                        and self.isVideoFormat(c["name"] or c["path"])]
                 if sub:
@@ -1889,7 +2594,17 @@ class Spider:
             return "", "无下载地址"
         return addr, ""
 
+
     def _p6_play_path(self, path):
+        now = time.time()
+        hit = self._cache_pan6_url.get(path)
+        if hit and hit.get("url") and now < hit.get("expire", 0):
+            return {
+                "parse": 0,
+                "jx": 0,
+                "url": hit["url"],
+                "header": {"User-Agent": PAN6_UA, "Referer": PAN6_SITE + "/"},
+            }
         picked = self._p6_pick_video(path)
         if not picked:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1899,6 +2614,10 @@ class Spider:
         if not addr:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "6盘取链失败: %s" % err}
+        if len(self._cache_pan6_url) > 200:
+            self._cache_pan6_url.clear()
+        for k in (picked.get("path") or path, path):
+            self._cache_pan6_url[k] = {"url": addr, "expire": now + PAN6_URL_TTL}
         return {
             "parse": 0,
             "jx": 0,
@@ -1906,14 +2625,9 @@ class Spider:
             "header": {"User-Agent": PAN6_UA, "Referer": PAN6_SITE + "/"},
         }
 
-    def _submit_offline_pan6(self, magnet):
-        """提交/解析 6盘 离线，完成后取直链播放。
 
-        顺序：
-          0) 本地文件路径缓存命中 -> 直接取直链
-          1) 按 info_hash 查离线任务 -> 已完成则取直链
-          2) 提交离线；轮询等待；完成后取直链
-        """
+    def _submit_offline_pan6(self, magnet):
+        """提交/解析 6盘离线，完成后取直链播放（优化版：带冷却与去重）。"""
         if not self._p6_ensure_login():
             tip = self._pan6_login_error or "请配置 pan6User/pan6Pass 或 pan6Token"
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1937,34 +2651,57 @@ class Spider:
         except Exception:
             task = None
         if task:
-            done, failed, name_or_msg = self._p6_task_state(task)
+            done, failed, msg = self._p6_task_state(task)
             if failed:
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "6盘离线任务失败: %s" % name_or_msg}
+                        "msg": "6盘离线任务失败: %s" % msg}
             if done:
                 file = self._p6_resolve_task_file(task)
                 if file:
                     self._cache_pan6_file[info_hash] = file
                     return self._p6_play_path(file)
+            elif msg:
+                now = time.time()
+                last = self._offline_pending.get(info_hash, 0)
+                if last and now - last < PAN6_SUBMIT_COOLDOWN:
+                    return {"parse": 0, "jx": 0, "url": "", "header": {},
+                            "msg": "6盘离线下载中（%s），稍后再点一次即可" % msg}
+
+        now = time.time()
+        with self._offline_lock:
+            last = self._offline_pending.get(info_hash, 0)
+            if last and now - last < PAN6_SUBMIT_COOLDOWN:
+                busy = True
+            else:
+                self._offline_pending[info_hash] = now
+                busy = False
+        if busy:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "刚提交过6盘离线，请稍后重试"}
 
         try:
-            res, err = self._p6_offline_add(magnet)
+            _res, err = self._p6_offline_add(magnet)
         except Exception as e:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "提交6盘离线失败：%s" % e}
+        self._p6_invalidate_task_list()
+
         if err:
-            # 提交失败也可能任务已存在，兜底再查一次
+            task = None
             try:
                 task = self._p6_offline_find_task(info_hash)
             except Exception:
                 task = None
             if task:
-                done, failed, name_or_msg = self._p6_task_state(task)
+                done, failed, msg = self._p6_task_state(task)
                 if done:
                     file = self._p6_resolve_task_file(task)
                     if file:
                         self._cache_pan6_file[info_hash] = file
                         return self._p6_play_path(file)
+                if failed:
+                    return {"parse": 0, "jx": 0, "url": "", "header": {},
+                            "msg": "6盘离线任务失败: %s" % msg}
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "6盘离线提交失败：%s" % err}
 
@@ -1991,22 +2728,55 @@ class Spider:
             "jdsignature": self._jav_sign(),
         }
 
-    def _jav_get(self, path, params=None, absolute=False):
-        url = path if (absolute or path.startswith("http")) else (self.api_base + path)
+    @staticmethod
+    def _jav_key(path, params, absolute=False):
         try:
-            if self._sess_jav is None:
-                return {}
-            r = self._sess_jav.get(url, params=params or {},
-                                   headers=self._jav_headers(),
-                                   timeout=self.timeout, verify=False)
-            r.encoding = "utf-8"
-            try:
-                return r.json()
-            except Exception:
-                m = re.search(r"\{.*\}", r.text or "", re.S)
-                return json.loads(m.group(0)) if m else {}
+            tail = json.dumps(params or {}, sort_keys=True, ensure_ascii=False)
         except Exception:
-            return {}
+            tail = str(params)
+        return "%s|%s|%s" % (path, tail, bool(absolute))
+
+    def _jav_get(self, path, params=None, absolute=False, use_cache=True):
+        key = self._jav_key(path, params, absolute)
+        now = time.time()
+        if use_cache and self.jav_cache_ttl > 0:
+            hit = self._cache_jav.get(key)
+            if hit and now - hit[0] < self.jav_cache_ttl:
+                return hit[1]
+
+        url = path if (absolute or path.startswith("http")) else (self.api_base + path)
+        data = {}
+        try:
+            if requests and self._sess_jav is not None:
+                r = self._sess_jav.get(url, params=params or {},
+                                       headers=self._jav_headers(),
+                                       timeout=self.timeout, verify=False)
+                r.encoding = "utf-8"
+                try:
+                    data = r.json()
+                except Exception:
+                    m = re.search(r"\{.*\}", r.text or "", re.S)
+                    data = json.loads(m.group(0)) if m else {}
+            else:
+                resp = _http("GET", url, headers=self._jav_headers(),
+                             params=params or {}, timeout=self.timeout)
+                try:
+                    data = resp.json()
+                except Exception:
+                    m = re.search(r"\{.*\}", resp.text or "", re.S)
+                    data = json.loads(m.group(0)) if m else {}
+        except Exception:
+            data = {}
+
+        if not isinstance(data, dict):
+            data = {}
+
+        # 只缓存有效结果：一次网络抖动不该把整页锁空十分钟
+        if use_cache and data and self.jav_cache_ttl > 0:
+            if len(self._cache_jav) > 400:
+                self._cache_jav.clear()
+            self._cache_jav[key] = (now, data)
+        return data
 
     def _jav_data(self, path, params=None, absolute=False):
         return (self._jav_get(path, params, absolute) or {}).get("data") or {}
@@ -2014,10 +2784,18 @@ class Spider:
     def _jav_pic(self, mid, raw=""):
         m = str(mid or "").strip()
         url = ("%s/covers/%s/%s.jpg" % (self.img_base, m[:2].lower(), m)) if m else (raw or "")
-        p = (self.img_proxy or "").strip()
-        if p and url:
+        if not url:
+            return url
+        mode = (self.pic_mode or "local").lower()
+        if mode == "ext" and self.img_proxy:
             try:
-                return p + quote(url, safe="")
+                return self.img_proxy + quote(url, safe="")
+            except Exception:
+                return url
+        if mode == "local":
+            try:
+                b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+                return IMG_PROXY_PREFIX + "?url=" + quote(b64, safe="")
             except Exception:
                 return url
         return url
