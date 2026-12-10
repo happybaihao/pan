@@ -26,14 +26,18 @@ except ImportError:
     _cf_wait = None
     FIRST_COMPLETED = None
 
-PAN6_USER = ""#6盘账号
-PAN6_PASS = ""#6盘密码
+PAN6_USER = ""
+PAN6_PASS = ""
 PAN6_TOKEN = ""
 PAN6_REFRESH = ""
 
 PAN115_COOKIE = (
-    ""#115cookie
+    ""
 )
+
+P115_SAFE_CODE = ""
+
+GY_TOKEN = ""
 
 PAN6_API_BASE = "https://grpcuserapi.2dland.cn"
 PAN6_SITE = "https://drive.2dland.cn"
@@ -1466,6 +1470,11 @@ PAN115_APP_VER = "4.8.2"
 PAN115_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 "
              "115Browser/36.0.0 Chromium/125")
+# 取链/播放统一用普通 Chrome UA：115 直链与生成时的 UA+cookie 绑定鉴权，
+# 用 115Browser UA 生成的直链在 TVBox 盒子里会因 UA 不匹配而 403 转圈。
+# 与盘搜 P115_WEB_UA 保持一致，盒子端实际播放可正常带 cookie。
+PAN115_WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
 PAN115_FILE_PREFIX = "pan115f:"
 OFF_PREFIX_115 = "http://115off/"
@@ -1476,6 +1485,8 @@ PAN115_POLL_TIMEOUT = 30
 PAN115_POLL_INTERVAL = 1
 PAN115_PLAY_WAIT = 30
 PAN115_SKIP_KEYWORDS = PAN6_SKIP_KEYWORDS
+PAN115_OFFLINE_DIR_NAMES = ("云下载", "离线下载")
+PAN115_OFFLINE_DIR_CID = "3433001084296100958"
 
 PAN115_URL_TTL = 1800
 PAN115_SUBMIT_COOLDOWN = 8
@@ -1495,6 +1506,8 @@ PAN115_FILE_URL_TTL = 1500
 PAN115_FILE_URL_FAIL_TTL = 10
 PAN115_FILE_URL_CACHE_MAX = 200
 PAN115_DISK_CACHE_MAX = 400
+P115_DELAY_DELETE = 0
+P115_KEEP_PREV = 0
 
 PAN115_RSA_N = 0x8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b8602136477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad6338c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f10a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683
 PAN115_RSA_E = 0x10001
@@ -1757,7 +1770,9 @@ def _115_disk_load():
         data = {}
     pc = data.get("pc") if isinstance(data.get("pc"), dict) else {}
     url = data.get("u") if isinstance(data.get("u"), dict) else {}
-    return {"pc": pc, "u": url}
+    f = data.get("f") if isinstance(data.get("f"), dict) else {}
+    n = data.get("n") if isinstance(data.get("n"), dict) else {}
+    return {"pc": pc, "u": url, "f": f, "n": n}
 
 def _115_disk_save(data):
     path = _115_cache_path()
@@ -1817,6 +1832,24 @@ class Pan115Spider:
         self._115_monitor_lock = threading.Lock()
         self._offline_lock = threading.RLock()
         self._offline_pending = set()
+        self._115_delay_delete = P115_DELAY_DELETE
+        self._115_keep_prev = P115_KEEP_PREV
+        self._115_hist_lock = threading.Lock()
+        self._115_last_fid = {}
+        self._115_last_name = {}
+        self._115_safe_code = P115_SAFE_CODE
+        self._115_safe_code_dead = False
+        # pickcode -> info_hash / fid，用于 pan115f: 这种"只有 pickcode"的播放
+        # 地址也能找回 hash 与待删 fid，否则删除链路会整条断掉。
+        self._115_pc_hash = {}
+        self._115_pc_fid = {}
+        self._115_pc_name = {}
+        # 落盘 CDN直链 pickcode -> 文件夹fid/hash 映射（照光鸭 _cache_cdn），
+        # 播放器缓存直链回来、跨进程、目录被风控时靠它反查触发删除链。
+        self._cache_cdn_115 = {}
+        self._115_search_fid = {}
+        self._115_purge_off = False
+        self._115_purge_miss = 0
 
     def getName(self):
         return "115盘"
@@ -1874,6 +1907,28 @@ class Pan115Spider:
         if extend.get("pan115SavePath") is not None:
             self.pan115_save_path = _to_text(
                 extend.get("pan115SavePath")) or "0"
+        if extend.get("p115DelayDelete") is not None:
+            try:
+                self._115_delay_delete = max(
+                    0, min(86400, int(extend["p115DelayDelete"])))
+            except Exception:
+                pass
+        if extend.get("p115KeepPrev") is not None:
+            try:
+                self._115_keep_prev = max(
+                    0, min(5, int(extend["p115KeepPrev"])))
+            except Exception:
+                pass
+        _sc = None
+        if "p115SafeCode" in extend:
+            _sc = _to_text(extend.get("p115SafeCode"))
+        elif "PAN_115_SAFE_CODE" in os.environ:
+            _sc = _to_text(os.environ.get("PAN_115_SAFE_CODE"))
+        if _sc is not None:
+            self._115_safe_code = (
+                "" if _sc.strip().lower() in (
+                    "", "0", "off", "false", "none", "no", "-", "关")
+                else _sc)
         for _key, _attr, _lo, _hi in (
             ("pan115FileUrlTTL", "pan115_file_url_ttl", 10, 86400),
             ("pan115UrlFailTTL", "pan115_file_url_fail_ttl", 0, 600),
@@ -1934,8 +1989,24 @@ class Pan115Spider:
         if vid.startswith("115off:"):
             return self._submit_offline_115(vid[7:].strip())
         if vid.startswith(PAN115_FILE_PREFIX):
-            pickcode = vid[len(PAN115_FILE_PREFIX):].strip()
-            return self._115_play_pickcode(pickcode)
+            # 地址形如 pan115f:<pickcode>@<info_hash>，hash 由 _p115_eps 内嵌，
+            # 播放时不再依赖反查（反查对"刚离线完还没播过"的集数必然失败）。
+            rest = vid[len(PAN115_FILE_PREFIX):].strip()
+            info_hash = ""
+            if "@" in rest:
+                pickcode, info_hash = rest.split("@", 1)
+                pickcode = pickcode.strip()
+                info_hash = info_hash.strip().lower()
+            else:
+                pickcode = rest
+            if not info_hash:
+                info_hash = self._115_hash_of_pc(pickcode)
+            if info_hash and pickcode:
+                try:
+                    self._115_pc_hash[pickcode] = info_hash
+                except Exception:
+                    pass
+            return self._115_play_pickcode(pickcode, info_hash)
         return {"parse": 0, "jx": 0, "url": "", "header": {},
                 "msg": "不支持的播放参数"}
 
@@ -2011,7 +2082,13 @@ class Pan115Spider:
             return None
         return it
 
-    def _115_disk_put(self, h, pc="", url="", ck=""):
+    def _115_disk_get_fid(self, h):
+        try:
+            return _to_text(self._115_disk_data["f"].get((h or "").lower()))
+        except Exception:
+            return ""
+
+    def _115_disk_put(self, h, pc="", url="", ck="", fid="", name=""):
         h = (h or "").lower()
         if not h:
             return
@@ -2022,6 +2099,10 @@ class Pan115Spider:
                 self._115_disk_data["u"][h] = {
                     "url": url, "ck": ck or "",
                     "exp": _115_url_expire(url)}
+            if fid:
+                self._115_disk_data["f"][h] = fid
+            if name:
+                self._115_disk_data.setdefault("n", {})[h] = name
             self._115_disk_flush()
         except Exception:
             pass
@@ -2053,7 +2134,7 @@ class Pan115Spider:
     def _115_result(url, cookie=""):
         return {
             "parse": 0, "jx": 0, "playUrl": "", "url": url,
-            "header": {"User-Agent": PAN115_UA, "Cookie": cookie,
+            "header": {"User-Agent": PAN115_WEB_UA, "Cookie": cookie,
                        "Referer": "https://115.com/"},
         }
 
@@ -2198,13 +2279,146 @@ class Pan115Spider:
         pct = _safe_int(task.get("percentDone"), 0)
         name = _to_text(task.get("name"))
         pick_code = _to_text(task.get("pick_code"))
+        file_id = _to_text(task.get("file_id"))
         msg = _to_text(task.get("status_text")) \
             or _to_text(task.get("display_status"))
-        if status == 2 or pct >= 100:
+        if status == 2 or pct >= 100 or (file_id and pick_code):
             return True, False, 100, name or "完成", pick_code
         if status < 0:
             return False, True, 0, msg or "115离线失败", ""
         return False, False, pct, name or "下载中", ""
+
+    def _115_list_dir(self, cid="0"):
+        """列 115 网盘目录（不用 /files/search，绕开风控 911）。"""
+        try:
+            self._115_require()
+            r = self.session.get(
+                "https://webapi.115.com/files",
+                params={
+                    "aid": 1, "cid": _to_text(cid) or "0",
+                    "o": "user_ptime", "asc": 0, "offset": 0,
+                    "show_dir": 1, "limit": 200, "type": 0,
+                    "format": "json",
+                },
+                headers=self._115_headers({"Referer": "https://115.com/"}),
+                timeout=20)
+            d = _115_json(r.text, {})
+            arr = d.get("data") if isinstance(d.get("data"), list) else []
+            return arr
+        except Exception:
+            return []
+
+    def _115_offline_cids(self):
+        """115 BT/磁力离线的落点目录（云下载等），动态从根目录定位。"""
+        out = []
+        try:
+            for it in self._115_list_dir("0"):
+                nm = _to_text(it.get("n") or it.get("name"))
+                fc = _safe_int(it.get("fc"), -1)
+                if fc == 0 and any(k in nm for k in PAN115_OFFLINE_DIR_NAMES):
+                    cid = _to_text(it.get("fid") or it.get("cid"))
+                    if cid and cid not in out:
+                        out.append(cid)
+        except Exception:
+            pass
+        if PAN115_OFFLINE_DIR_CID and PAN115_OFFLINE_DIR_CID not in out:
+            out.append(PAN115_OFFLINE_DIR_CID)
+        return out
+
+    @staticmethod
+    def _115_magnet_name(magnet):
+        """从磁力链接取显示名 dn=，用于按名字在网盘里定位文件夹。"""
+        text = _to_text(magnet) or ""
+        try:
+            q = urllib.parse.parse_qs(
+                urllib.parse.urlparse(text).query or "")
+            dn = (q.get("dn") or q.get("DN") or [""])[0]
+            if dn:
+                return urllib.parse.unquote(dn).strip()
+        except Exception:
+            pass
+        m = re.search(r"[?&]dn=([^&]+)", text)
+        if m:
+            try:
+                return urllib.parse.unquote(m.group(1)).strip()
+            except Exception:
+                return m.group(1).strip()
+        return ""
+
+    @staticmethod
+    def _115_name_key(name):
+        """归一化名字：去扩展名/tmdb 标记/标点空格，转小写。"""
+        s = _to_text(name).lower()
+        s = re.sub(r"\.[a-z0-9]{1,5}$", "", s)
+        s = re.sub(r"[\{\(\[]\s*tmdb(id)?[-_=]?\s*\d+\s*[\}\)\]]", "", s)
+        s = re.sub(r"[\s\-_.·　]+", "", s)
+        return s
+
+    @staticmethod
+    def _115_name_numbers(name):
+        return set(re.findall(r"\d{5,}", _to_text(name)))
+
+    def _115_find_video_on_disk(self, name, cid="0"):
+        """光鸭式：按名字在网盘里找已落盘的视频，不看离线任务状态。
+        115 的 BT 离线会建同名文件夹并把视频放进去，这里先定位文件夹再进里面找视频。
+        返回候选 [(pickcode, del_fid, del_name), ...]，del_fid 传文件夹 fid 便于整部删除。
+        """
+        key = self._115_name_key(name)
+        knums = self._115_name_numbers(name)
+        if not key:
+            return []
+        items = self._115_list_dir(cid)
+        targets = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            fn = _to_text(it.get("n") or it.get("name"))
+            fid = _to_text(it.get("fid") or it.get("cid"))
+            if not fn or not fid:
+                continue
+            fkey = self._115_name_key(fn)
+            fnums = self._115_name_numbers(fn)
+            hit = bool(knums & fnums)
+            if not hit and (fkey == key or
+                            (len(key) >= 10 and len(fkey) >= 10 and
+                             (key in fkey or fkey in key))):
+                hit = True
+            if hit:
+                targets.append((it, fn, fid,
+                                _safe_int(it.get("fc"), -1) == 0))
+        cands = []
+        _min_video_size = 100 * 1024 * 1024
+        def _skip(name):
+            low = _to_text(name).lower()
+            return any(k in low for k in PAN115_SKIP_KEYWORDS)
+        for it, fn, fid, is_dir in targets:
+            pc = _to_text(it.get("pc"))
+            if not is_dir and pc and self.isVideoFormat(fn) \
+                    and not _skip(fn):
+                cands.append((pc, fid, fn, _safe_int(it.get("s"), 0)))
+        for it, fn, fid, is_dir in targets:
+            if not is_dir:
+                continue
+            subs = []
+            for sub in self._115_list_dir(fid):
+                if not isinstance(sub, dict):
+                    continue
+                sn = _to_text(sub.get("n") or sub.get("name"))
+                spc = _to_text(sub.get("pc"))
+                if not spc or _skip(sn):
+                    continue
+                ssize = _safe_int(sub.get("s"), 0)
+                if not (self.isVideoFormat(sn) or
+                        _safe_int(sub.get("fc"), 0) == 1):
+                    continue
+                if ssize and ssize < _min_video_size:
+                    continue
+                subs.append((spc, ssize, sn))
+            subs.sort(key=lambda x: x[1], reverse=True)
+            for spc, _size, sn in subs:
+                cands.append((spc, fid, fn, _size))
+        cands.sort(key=lambda x: x[3], reverse=True)
+        return [(c[0], c[1], c[2]) for c in cands]
 
     def _115_quick_probe(self, info_hash):
         task = self._115_find_task_safe(info_hash)
@@ -2222,7 +2436,7 @@ class Pan115Spider:
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": str(len(body)),
             "Cookie": self.cookie,
-            "User-Agent": PAN115_UA,
+            "User-Agent": PAN115_WEB_UA,
             "Referer": "https://115.com/",
             "Origin": "https://115.com",
         }
@@ -2239,19 +2453,9 @@ class Pan115Spider:
         if not real_url:
             msg = _115_find_msg_deep(decoded) if decoded else ""
             return "", self.cookie, "115限制: %s" % (msg or "未发现下载链接")
-        new_cookie = ""
-        try:
-            raw_headers = getattr(getattr(r, "raw", None), "headers", None)
-            if raw_headers is not None and hasattr(raw_headers, "getlist"):
-                new_cookie = _115_set_cookie_text(
-                    raw_headers.getlist("Set-Cookie"))
-        except Exception:
-            new_cookie = ""
-        if not new_cookie:
-            new_cookie = _115_set_cookie_text(r.headers.get("Set-Cookie"))
-        final_cookie = "; ".join(
-            c for c in (self.cookie, new_cookie) if c)
-        return real_url, final_cookie, ""
+        # 不合并 downurl 响应里新下发的 Set-Cookie：直链与"普通 UA + 原始
+        # cookie"绑定鉴权，返回原始 cookie 才能与生成的直链自洽，并与盘搜一致。
+        return real_url, self.cookie, ""
 
     def _115_resolve_url(self, pickcode):
         if not pickcode:
@@ -2282,26 +2486,98 @@ class Pan115Spider:
             "expire": now + self.pan115_file_url_ttl}
         return url, ck, ""
 
-    def _115_play_pickcode(self, pickcode, info_hash=""):
+    def _115_forget_url(self, pickcode, info_hash=""):
+        pc = _to_text(pickcode)
+        if pc:
+            try:
+                self._115_file_url_cache.pop(pc, None)
+            except Exception:
+                pass
+        h = _to_text(info_hash or "").lower()
+        if h:
+            try:
+                self._cache_115_url.pop(h, None)
+                if self._115_disk_data["u"].pop(h, None) is not None:
+                    self._115_disk_flush()
+            except Exception:
+                pass
+        if pc:
+            try:
+                self._115_file_url_fail.pop(pc, None)
+            except Exception:
+                pass
+
+    def _115_play_pickcode(self, pickcode, info_hash="", remember=True):
         if not pickcode:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "115 播放参数错误"}
         if info_hash:
-            hit = self._115_disk_get_url(info_hash)
-            if hit:
-                return self._115_result(hit.get("url") or "",
-                                        hit.get("ck") or "")
+            self._115_forget_url(pickcode, info_hash)
         url, ck, err = self._115_resolve_url(pickcode)
+        if not url:
+            self._115_forget_url(pickcode, info_hash)
+            url, ck, err = self._115_resolve_url(pickcode)
         if not url:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "115取链失败: %s" % err}
         if info_hash:
+            self._115_pc_hash[pickcode] = info_hash
             self._cache_115_url[info_hash] = {
                 "pickcode": pickcode, "url": url, "cookie": ck,
                 "expire": time.time() + PAN115_URL_TTL,
             }
             self._115_disk_put(info_hash, pc=pickcode, url=url, ck=ck)
+        # 照光鸭 _note_cdn_link：生成直链时落盘记录 pickcode -> 本部文件夹 fid/hash，
+        # 供播放器缓存直链回来、跨进程、目录被风控时反查触发删除链。
+        try:
+            _folder = _to_text(self._115_pc_fid.get(pickcode))
+            if not _folder:
+                _folder, _ = self._115_fid_of_pc(pickcode)
+            self._note_115_cdn_link(url, pickcode, _folder, info_hash)
+        except Exception:
+            pass
+        if remember:
+            self._note_115_played(info_hash, pickcode)
         return self._115_result(url, ck)
+
+    def _115_redo_offline(self, info_hash, magnet):
+        self._115_forget(info_hash)
+        self._cache_115_task.pop(info_hash, None)
+        try:
+            self._delete_115_task(info_hash)
+            self._115_invalidate_task_list()
+        except Exception:
+            pass
+        ok, err = False, ""
+        try:
+            ok, err = self._115_offline_add(magnet)
+            self._115_last_submit[info_hash] = time.time()
+        except Exception:
+            pass
+        if ok and self.pan115_play_wait > 0:
+            try:
+                task2, wm = self._115_wait_done_task(
+                    info_hash, timeout=self.pan115_play_wait)
+                if task2:
+                    pc2, e2 = self._115_resolve_task_file(task2)
+                    if pc2:
+                        r2 = self._115_play_pickcode(pc2, info_hash)
+                        if r2.get("url"):
+                            return r2
+            except Exception:
+                pass
+        return {"parse": 0, "jx": 0, "url": "", "header": {},
+                "msg": "115文件已失效，正在重新离线，请稍后再点一次播放"}
+
+    def _115_play_or_reoffline(self, pick_code, info_hash, magnet):
+        res = self._115_play_pickcode(pick_code, info_hash)
+        if res.get("url"):
+            return res
+        msg = _to_text(res.get("msg"))
+        if not any(k in msg for k in ("提取码", "失效", "不存在",
+                                      "已删除", "未找到")):
+            return res
+        return self._115_redo_offline(info_hash, magnet)
 
     def _115_search(self, keyword, page=1):
         self._115_require()
@@ -2349,6 +2625,7 @@ class Pan115Spider:
                 if not self.isVideoFormat(name):
                     continue
                 vids.append({"name": name, "pc": pc,
+                             "fid": _to_text(it.get("fid") or it.get("cid")),
                              "size": _safe_int(it.get("s") or it.get("size"))})
             except Exception:
                 continue
@@ -2364,20 +2641,635 @@ class Pan115Spider:
         if exact:
             vids = exact
         vids.sort(key=lambda c: c.get("size") or 0, reverse=True)
+        try:
+            # 搜索命中的文件也记下 fid，避免这条路径完全不进删除队列
+            if vids[0].get("fid"):
+                self._115_search_fid[vids[0]["pc"]] = vids[0]["fid"]
+        except Exception:
+            pass
         return vids[0]["pc"], ""
 
+    def _115_hist_path(self):
+        # 关键修复：绝不能用整个 cookie 算状态文件名！
+        # 115 的 SEID/CID 是会话级的，每次登录/刷新都会变，
+        # cookie 一变 -> 状态文件名变 -> 读到的永远是空文件 ->
+        # last 永远为空 -> "播下一个删上一个"永远不触发。
+        # 光鸭用设备名算 hash，所以一直正常。这里改用 UID（账号唯一且稳定）。
+        fp = self._115_stable_key()
+        try:
+            return os.path.join(tempfile.gettempdir(),
+                                ".niucav_115_hist_%s.json" % fp)
+        except Exception:
+            return ""
+
+    def _115_stable_key(self):
+        """跨会话稳定的标识：优先 UID（账号固定），退回主机名。
+        绝不含 SEID/CID（会话级，会刷新）。"""
+        seed = ""
+        try:
+            m = re.search(r"(?:^|;\s*)UID=([^;]+)", _to_text(self.cookie))
+            if m:
+                seed = m.group(1).strip()
+        except Exception:
+            seed = ""
+        if not seed:
+            try:
+                import socket as _sk
+                seed = _sk.gethostname()
+            except Exception:
+                seed = "115"
+        return hashlib.md5(seed.encode("utf-8")).hexdigest()[:8]
+
+    def _115_load_state(self):
+        p = self._115_hist_path()
+        if not p:
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _115_save_state(self, st):
+        p = self._115_hist_path()
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8") as fp:
+                json.dump(st, fp)
+        except Exception:
+            pass
+
+    def _115_safe_code_ok(self):
+        code = _to_text(getattr(self, "_115_safe_code", ""))
+        if not code or getattr(self, "_115_safe_code_dead", False):
+            return ""
+        if not re.fullmatch(r"\d{1,6}", code):
+            return ""
+        return code.zfill(6)
+
+    def _rb_list_115(self):
+        try:
+            self._115_require()
+            r = self.session.get("https://webapi.115.com/rb",
+                                 params={"aid": 7, "cid": 0,
+                                         "offset": 0, "limit": 100},
+                                 headers=self._115_headers({}), timeout=20)
+        except Exception:
+            return []
+        d = _115_json(r.text, {})
+        out = []
+        for it in (d.get("data") or []):
+            rid = _to_text(it.get("id"))
+            nm = _to_text(it.get("file_name") or it.get("n"))
+            if rid and nm:
+                out.append({"rid": rid, "name": nm,
+                            "dtime": _safe_int(it.get("dtime"))})
+        return out
+
+    def _purge_115_recycle(self, name):
+        code = self._115_safe_code_ok()
+        nm = _to_text(name)
+        if not code or not nm:
+            return False
+        if getattr(self, "_115_purge_off", False):
+            return False
+        try:
+            cand = [x for x in self._rb_list_115() if x["name"] == nm]
+        except Exception:
+            cand = []
+        if not cand:
+            # 只等一次，避免每次换片都在播放线程里干等 4 秒
+            try:
+                time.sleep(0.8)
+                cand = [x for x in self._rb_list_115() if x["name"] == nm]
+            except Exception:
+                cand = []
+        if not cand:
+            self._115_purge_miss = getattr(self, "_115_purge_miss", 0) + 1
+            if self._115_purge_miss >= 3:
+                self._115_purge_off = True
+                try:
+                    print("[115] 回收站里一直查不到同名文件，本次会话跳过"
+                          "彻底删除（文件仍在回收站，15 天后自动清空）。"
+                          "如需彻底删除，请在 115 后台设置安全密钥并配置 "
+                          "p115SafeCode。")
+                except Exception:
+                    pass
+            return False
+        cand.sort(key=lambda x: x["dtime"], reverse=True)
+        rid = cand[0]["rid"]
+        try:
+            r = self.session.post("https://webapi.115.com/rb/clean",
+                                  data={"rid[0]": rid, "password": code},
+                                  headers=self._115_headers({}), timeout=20)
+        except Exception:
+            return False
+        d = _115_json(r.text, {})
+        if d.get("state"):
+            return True
+        err = _to_text(d.get("error"))
+        if "安全密钥" in err or "密钥" in err or "密码" in err:
+            self._115_safe_code_dead = True
+            try:
+                print("[115] 安全密钥不对（%s），已停用彻底删除；"
+                      "文件留在回收站，15 天后自动清空" % err)
+            except Exception:
+                pass
+            return False
+        try:
+            time.sleep(1.2)
+            r = self.session.post("https://webapi.115.com/rb/clean",
+                                  data={"rid[0]": rid, "password": code},
+                                  headers=self._115_headers({}), timeout=20)
+            return bool(_115_json(r.text, {}).get("state"))
+        except Exception:
+            return False
+
+    def _delete_115_file(self, fid, name=""):
+        if not fid:
+            return False
+        err = ""
+        try:
+            self._115_require()
+            r = self.session.post("https://webapi.115.com/rb/delete",
+                                  data={"fid[0]": fid},
+                                  headers=self._115_headers({}),
+                                  timeout=20)
+            d = _115_json(r.text, {})
+            ok = bool(d.get("state"))
+            err = _to_text(d.get("error") or d.get("msg"))
+        except Exception:
+            return False
+        if not ok and ("已删除" in err or "不存在" in err):
+            # 目标早就不在了，也算删成功，避免卡在死 fid 上反复重试。
+            ok, name = True, ""
+        if ok and name:
+            try:
+                self._purge_115_recycle(name)
+            except Exception:
+                pass
+        return ok
+
+    def _delete_115_task(self, info_hash):
+        h = _to_text(info_hash).lower()
+        if not h:
+            return
+        try:
+            self._115_require()
+            self.session.post("https://115.com/web/lixian/?ct=lixian&ac=task_del",
+                              data={"hash[0]": h},
+                              headers=self._115_headers(_PAN115_LIXIAN_HEADERS),
+                              timeout=15)
+        except Exception:
+            pass
+
+    def _115_forget(self, info_hash):
+        h = _to_text(info_hash)
+        if not h:
+            return
+        try:
+            pcs = set()
+            for _src in (self._cache_115_file.get(h),
+                         self._cache_115_file.get(h.lower()),
+                         (self._115_disk_data.get("pc") or {}).get(h),
+                         (self._115_disk_data.get("pc") or {}).get(h.lower())):
+                _pc = _to_text(_src)
+                if _pc:
+                    pcs.add(_pc)
+            for _pc in pcs:
+                self._115_file_url_cache.pop(_pc, None)
+            for _k in {h, h.lower()}:
+                self._cache_115_file.pop(_k, None)
+                self._cache_115_url.pop(_k, None)
+                self._cache_115_task.pop(_k, None)
+                self._115_last_fid.pop(_k, None)
+            for _k in {h, h.lower()}:
+                self._115_disk_data["pc"].pop(_k, None)
+                self._115_disk_data["u"].pop(_k, None)
+                # 一起清掉 fid/名字，否则下次播放会拿着"已删除的 fid"
+                # 继续进删除队列，链路就卡死了。
+                self._115_disk_data["f"].pop(_k, None)
+                self._115_disk_data["n"].pop(_k, None)
+            for _pc in [k for k, v in self._115_pc_hash.items()
+                        if _to_text(v) in {h, h.lower()}]:
+                self._115_pc_hash.pop(_pc, None)
+                self._115_pc_fid.pop(_pc, None)
+                self._115_pc_name.pop(_pc, None)
+            self._115_disk_flush()
+        except Exception:
+            pass
+
+    def _remember_115(self, fid, info_hash, name=""):
+        cur = _to_text(fid)
+        if not cur:
+            return
+        delay = max(0, _safe_int(getattr(self, "_115_delay_delete",
+                                         P115_DELAY_DELETE),
+                                 P115_DELAY_DELETE))
+        try:
+            with self._115_hist_lock:
+                st = self._115_load_state()
+                pending = [x for x in (st.get("pending") or [])
+                           if isinstance(x, dict)
+                           and _to_text(x.get("fid")) not in ("", cur)]
+                last = _to_text(st.get("last"))
+                if last and last != cur and \
+                        not any(_to_text(x.get("fid")) == last for x in pending):
+                    pending.append({"fid": last,
+                                    "h": _to_text(st.get("last_h")),
+                                    "name": _to_text(st.get("last_name")),
+                                    "due": int(time.time()) + delay})
+                self._115_save_state({"last": cur,
+                                      "last_h": _to_text(info_hash),
+                                      "last_name": _to_text(name),
+                                      "pending": pending[:10]})
+        except Exception:
+            pass
+        # 换片即删：同步清掉已切换走的旧片，不依赖短进程里活不到的后台线程。
+        # pending 里只含 last(上一部)，当前 cur 已被排除，同步删除不会误删在播的。
+        # delay=0（默认）时 force=True 立即删；显式配了 p115DelayDelete 才按秒等。
+        self._flush_115(force=delay <= 0)
+        if delay > 0:
+            try:
+                threading.Thread(target=self._flush_later_115,
+                                 args=(delay,), daemon=True).start()
+            except Exception:
+                pass
+
+    def _flush_later_115(self, delay):
+        try:
+            time.sleep(delay + 1)
+        except Exception:
+            return
+        self._flush_115()
+
+    def _flush_115(self, force=False):
+        due = []
+        try:
+            with self._115_hist_lock:
+                st = self._115_load_state()
+                pending = [x for x in (st.get("pending") or [])
+                           if isinstance(x, dict)]
+                now = time.time()
+
+                def _expired(x):
+                    return force or _safe_int(x.get("due")) <= now
+
+                try:
+                    _keep_n = max(0, _safe_int(
+                        getattr(self, "_115_keep_prev", 0), 0))
+                except Exception:
+                    _keep_n = 0
+                _keep_n = min(_keep_n, len(pending))
+                _protect = ({id(y) for y in pending[-_keep_n:]}
+                            if (_keep_n and not force) else set())
+                due = [x for x in pending
+                       if id(x) not in _protect and _expired(x)]
+                if due:
+                    _due_ids = {id(y) for y in due}
+                    st["pending"] = [x for x in pending
+                                     if id(x) not in _due_ids]
+                    self._115_save_state(st)
+        except Exception:
+            return 0
+        n, done, retry = 0, set(), []
+        for x in due:
+            fid = _to_text(x.get("fid"))
+            if not fid or fid in done:
+                continue
+            done.add(fid)
+            if self._delete_115_file(fid, _to_text(x.get("name"))):
+                n += 1
+                h = _to_text(x.get("h"))
+                if h and not h.startswith("pc:"):
+                    self._delete_115_task(h)
+                    self._115_forget(h)
+            else:
+                # 删除失败（风控/网络抖动）不要直接丢弃，隔一会儿重试，
+                # 最多 3 次，否则这一部就永远留在云下载里了。
+                att = _safe_int(x.get("att"), 0) + 1
+                if att < 3:
+                    x["att"] = att
+                    x["due"] = int(time.time()) + 30
+                    retry.append(x)
+        if retry:
+            try:
+                with self._115_hist_lock:
+                    st2 = self._115_load_state()
+                    pend = [y for y in (st2.get("pending") or [])
+                            if isinstance(y, dict)]
+                    known = {_to_text(y.get("fid")) for y in pend}
+                    for x2 in retry:
+                        if _to_text(x2.get("fid")) not in known:
+                            pend.append(x2)
+                    st2["pending"] = pend[:10]
+                    self._115_save_state(st2)
+            except Exception:
+                pass
+        if n:
+            try:
+                print("[115] 删除上一部", n, "个")
+            except Exception:
+                pass
+        return n
+
+    def _115_hash_of_pc(self, pickcode):
+        """反查 pickcode 对应的 info_hash（内存优先，再翻磁盘缓存）。"""
+        pc = _to_text(pickcode)
+        if not pc:
+            return ""
+        h = self._115_pc_hash.get(pc)
+        if h:
+            return h
+        try:
+            for k, v in (self._115_disk_data.get("pc") or {}).items():
+                if _to_text(v) == pc:
+                    self._115_pc_hash[pc] = k
+                    return k
+        except Exception:
+            pass
+        return ""
+
+    def _115_fid_of_pc(self, pickcode):
+        """按 pickcode 在网盘（云下载目录及其子目录）里定位所属 fid。
+        返回 (fid, name)，找不到返回 ("", "")。用于 fid 丢失时的兜底。"""
+        pc = _to_text(pickcode)
+        if not pc:
+            return "", ""
+        hit = self._115_pc_fid.get(pc)
+        if hit:
+            return hit, _to_text(self._115_pc_name.get(pc))
+        try:
+            for cid in self._115_offline_cids():
+                items = [x for x in self._115_list_dir(cid)
+                         if isinstance(x, dict)]
+                for it in items:
+                    if _to_text(it.get("pc")) != pc:
+                        continue
+                    fid = _to_text(it.get("fid") or it.get("cid"))
+                    if fid:
+                        self._115_pc_fid[pc] = fid
+                        self._115_pc_name[pc] = _to_text(
+                            it.get("n") or it.get("name"))
+                        return fid, _to_text(it.get("n") or it.get("name"))
+                for it in items:
+                    fid = _to_text(it.get("fid") or it.get("cid"))
+                    if not fid or _safe_int(it.get("fc"), -1) != 0:
+                        continue
+                    for sub in self._115_list_dir(fid):
+                        if not isinstance(sub, dict):
+                            continue
+                        if _to_text(sub.get("pc")) != pc:
+                            continue
+                        self._115_pc_fid[pc] = fid
+                        self._115_pc_name[pc] = _to_text(
+                            it.get("n") or it.get("name"))
+                        return fid, self._115_pc_name[pc]
+        except Exception:
+            pass
+        return "", ""
+
+    def _115_pickcode_of_cdn_url(self, url):
+        """从 115 CDN 直链里提取 pickcode。
+        直链形如 https://cdnfhnfile.115cdn.net/.../10.mp4?...&d=vip-<uid>-<pickcode>-1-0&...
+        播放器常把解析好的直链缓存进播放列表，下次点播直接拿这条 http 地址，
+        不再回脚本 → 删除链永远不触发。这里把直链里的 pickcode 抠出来。"""
+        u = _to_text(url)
+        if not u or "115cdn.net" not in u:
+            return ""
+        try:
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(u).query)
+            d = (q.get("d") or [""])[0]
+            parts = [x for x in d.split("-") if x]
+            # vip-<uid>-<pickcode>-<...>  pickcode 是第 3 段（index 2）
+            for seg in parts:
+                if seg.startswith("vip") or seg.isdigit():
+                    continue
+                if len(seg) >= 12 and re.match(r"^[a-z0-9]+$", seg):
+                    return seg
+        except Exception:
+            pass
+        return ""
+
+    def _115_cdn_path(self):
+        # 落盘的 CDN直链 pickcode -> 文件夹 fid/hash 映射（照光鸭 _gy_cdn_path）。
+        # 稳定 key 用 UID（SEID/CID 会话级会变），跨进程可读。
+        try:
+            return os.path.join(tempfile.gettempdir(),
+                                ".niucav_115_cdn_%s.json" % self._115_stable_key())
+        except Exception:
+            return ""
+
+    def _115_cdn_load(self):
+        p = self._115_cdn_path()
+        if not p:
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _115_cdn_save(self, data):
+        p = self._115_cdn_path()
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8") as fp:
+                json.dump(data, fp)
+        except Exception:
+            pass
+
+    def _115_cdn_get(self, pc):
+        pc = _to_text(pc)
+        if not pc:
+            return None
+        rec = self._cache_cdn_115.get(pc)
+        if rec:
+            return rec
+        rec = self._115_cdn_load().get(pc)
+        if isinstance(rec, dict):
+            self._cache_cdn_115[pc] = rec
+            return rec
+        return None
+
+    def _115_cdn_put(self, pc, rec):
+        pc = _to_text(pc)
+        if not pc or not isinstance(rec, dict):
+            return
+        self._cache_cdn_115[pc] = rec
+        try:
+            data = self._115_cdn_load()
+            data[pc] = rec
+            if len(data) > 200:
+                data = dict(sorted(
+                    data.items(),
+                    key=lambda kv: _safe_int((kv[1] or {}).get("ts"), 0),
+                    reverse=True)[:200])
+            self._115_cdn_save(data)
+        except Exception:
+            pass
+
+    def _note_115_cdn_link(self, url, pickcode, folder_fid="", info_hash=""):
+        """生成直链时记下 pickcode -> 本部文件夹 fid/hash（落盘）。
+        与光鸭 _note_cdn_link 对齐：播放器缓存直链回来、跨进程、
+        目录被风控时都能靠这张表反查到部，删除链不再断。"""
+        try:
+            pc = _to_text(pickcode)
+            if not pc:
+                return
+            folder = _to_text(folder_fid)
+            hh = _to_text(info_hash).lower()
+            self._115_cdn_put(pc, {"folder": folder, "h": hh,
+                                   "ts": int(time.time())})
+        except Exception:
+            pass
+
+    def note_from_cdn_url(self, url):
+        """播放器拿缓存的 115 直链回来点播时，用它补触发删除链。
+        完全照光鸭：先查落盘映射反查 pickcode->folder/hash，再走统一入口
+        _note_115_played 实时查当前任务取真实 fid，避免静态旧 folder 导致
+        cur==last 不删。返回 True 表示成功记下本集并触发了删上一部。"""
+        try:
+            pc = self._115_pickcode_of_cdn_url(url)
+            if not pc:
+                return False
+            rec = self._115_cdn_get(pc) or {}
+            folder = _to_text(rec.get("folder"))
+            h = _to_text(rec.get("h"))
+            # 没落盘映射（老进程生成的直链）才按 pickcode 扫目录兜底
+            if not folder:
+                hit = self._115_pc_fid.get(pc)
+                if hit:
+                    folder = hit
+            if not folder:
+                folder, _ = self._115_fid_of_pc(pc)
+            if not folder and not h:
+                return False
+            if not h:
+                h = self._115_hash_of_pc(pc) or ("pc:" + pc)
+            # 走统一入口（与光鸭 _note_gy_played 对齐）
+            self._note_115_played(h, pc, fallback_fid=folder)
+            return True
+        except Exception:
+            return False
+
+    def _note_115_played(self, info_hash="", pickcode="", fallback_fid=""):
+        """记住本次播放的 fid 并排删上一部——完全照抄光鸭 _play_task 的模式：
+        光鸭播放成功时是从【当前任务对象】实时取文件夹 fid，从不按 hash 读缓存。
+        115 原来按 info_hash 读 _115_last_fid 缓存，重复视频 hash 相同就拿到旧 fid，
+        cur==last 于是一部都不删。这里改成：先按 hash 实时查当前任务拿 file_id，
+        查不到再用 pickcode 反查，再退回 CDN 落盘映射的 folder（fallback_fid），
+        最后才退回缓存。这样每次换片（含重复片）都能拿到"这一部"的真实 fid，
+        删除链路和光鸭一致。"""
+        h = _to_text(info_hash).lower()
+        if not h and pickcode:
+            h = "pc:" + _to_text(pickcode)
+        if not h:
+            return
+
+        fid, nm = "", ""
+        # ① 光鸭模式：按 hash 实时查当前任务，从任务里直接取 file_id
+        if not h.startswith("pc:"):
+            try:
+                task = self._115_find_task_safe(h, ttl=0)
+                if isinstance(task, dict):
+                    fid = _to_text(task.get("file_id"))
+                    nm = _to_text(task.get("name"))
+            except Exception:
+                fid, nm = "", ""
+        # ② 任务查不到时，按 pickcode 反查所属文件夹
+        if not fid and pickcode:
+            try:
+                fid, nm2 = self._115_fid_of_pc(pickcode)
+                if nm2 and not nm:
+                    nm = nm2
+            except Exception:
+                fid = ""
+        # ③ CDN 直链回调传来的 folder（落盘映射反查结果），实时查/扫目录都失败时兜底
+        if not fid and fallback_fid:
+            fid = _to_text(fallback_fid)
+        # ④ 最后才退回本地缓存（旧行为，仅兜底）
+        if not fid:
+            fid = self._115_last_fid.get(h) or self._115_disk_get_fid(h)
+            nm = nm or self._115_last_name.get(h) or _to_text(
+                (self._115_disk_data.get("n") or {}).get(h))
+        if not fid:
+            return
+        self._115_last_fid[h] = fid
+        self._115_last_name[h] = nm
+        self._115_disk_put(h, fid=fid, name=nm)
+        try:
+            self._remember_115(fid, h, nm)
+        except Exception:
+            pass
+
+    def _115_pick_in_dir(self, fid):
+        """列 115 目录，按体积取最大的视频文件（正片），过滤广告小文件。
+        与 6 盘 _p6_pick_video / _pick_in_dir 同逻辑。"""
+        subs = self._115_list_dir(fid)
+        vids = []
+        for s in subs:
+            if not isinstance(s, dict):
+                continue
+            sn = _to_text(s.get("n") or s.get("name"))
+            pc = _to_text(s.get("pc"))
+            if not pc or not sn:
+                continue
+            if not self.isVideoFormat(sn):
+                continue
+            if any(k in sn.lower() for k in PAN115_SKIP_KEYWORDS):
+                continue
+            vids.append((_safe_int(s.get("s"), 0), pc))
+        if not vids:
+            return ""
+        vids.sort(key=lambda x: x[0], reverse=True)
+        return vids[0][1]
+
     def _115_resolve_task_file(self, task):
-        pick_code = _to_text(task.get("pick_code"))
         name = _to_text(task.get("name"))
+        info_hash = _to_text(task.get("info_hash")).lower()
+        file_id = _to_text(task.get("file_id"))
+        pick_code = _to_text(task.get("pick_code"))
+        try:
+            if info_hash and file_id:
+                self._115_last_fid[info_hash] = file_id
+                self._115_disk_put(info_hash, fid=file_id, name=name)
+            if info_hash and name:
+                self._115_last_name[info_hash] = name
+        except Exception:
+            pass
+
+        if file_id:
+            pc = self._115_pick_in_dir(file_id)
+            if pc:
+                return pc, ""
+            if pick_code:
+                url, _ck, _err = self._115_resolve_url(pick_code)
+                if url:
+                    return pick_code, ""
         if pick_code:
             url, _ck, _err = self._115_resolve_url(pick_code)
             if url:
                 return pick_code, ""
         if name:
-            pc, err = self._115_pick_from_search(name)
+            pc = self._115_pick_from_search(name)
             if pc:
+                try:
+                    sf = _to_text(self._115_search_fid.get(pc))
+                    if info_hash and sf and \
+                            not (self._115_last_fid.get(info_hash)
+                                 or self._115_disk_get_fid(info_hash)):
+                        self._115_last_fid[info_hash] = sf
+                        self._115_disk_put(info_hash, fid=sf, name=name)
+                except Exception:
+                    pass
                 return pc, ""
-            return "", err or "网盘中未找到视频文件"
+            return "", "网盘中未找到视频文件"
         return "", "任务未返回文件信息"
 
     def _submit_offline_115(self, magnet):
@@ -2401,6 +3293,8 @@ class Pan115Spider:
 
         hit_url = self._115_disk_get_url(info_hash)
         if hit_url:
+            self._note_115_played(info_hash,
+                                  self._115_disk_get_pc(info_hash))
             return self._115_result(hit_url.get("url") or "",
                                     hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(info_hash)
@@ -2424,16 +3318,33 @@ class Pan115Spider:
                                                "msg": msg}
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "115离线任务失败: %s" % msg}
-        if done and task:
+        if task and not failed:
             pick_code, err = self._115_resolve_task_file(task)
             if pick_code:
                 self._cache_115_file[info_hash] = pick_code
-                self._cache_115_task[info_hash] = {"ts": time.time(),
-                                                   "state": "done"}
-                return self._115_play_pickcode(pick_code, info_hash)
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "115离线已完成，但未找到可播放文件（%s）"
-                           % (err or "请确认网盘文件")}
+                self._cache_115_task[info_hash] = {
+                    "ts": time.time(), "state": "done"}
+                return self._115_play_or_reoffline(pick_code, info_hash, magnet)
+            if done:
+                return self._115_redo_offline(info_hash, magnet)
+        if not task:
+            disk_name = (self._115_last_name.get(info_hash)
+                         or self._115_magnet_name(magnet))
+            if disk_name:
+                try:
+                    for cid in self._115_offline_cids():
+                        for pc, dfid, dn in self._115_find_video_on_disk(
+                                disk_name, cid):
+                            self._115_last_fid[info_hash] = dfid
+                            self._115_last_name[info_hash] = disk_name
+                            res = self._115_play_pickcode(pc, info_hash)
+                            if res.get("url"):
+                                self._cache_115_file[info_hash] = pc
+                                self._cache_115_task[info_hash] = {
+                                    "ts": time.time(), "state": "done"}
+                                return res
+                except Exception:
+                    pass
         if task and not done:
             self._cache_115_task[info_hash] = {"ts": time.time(),
                                                "state": "downloading",
@@ -2447,7 +3358,7 @@ class Pan115Spider:
                         self._cache_115_file[info_hash] = pick_code
                         self._cache_115_task[info_hash] = {
                             "ts": time.time(), "state": "done"}
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "115离线下载中（%s），稍后再点一次即可自动播放"
                                % (wait_msg or "请稍候")}
@@ -2467,7 +3378,7 @@ class Pan115Spider:
                         self._cache_115_file[info_hash] = pick_code
                         self._cache_115_task[info_hash] = {
                             "ts": time.time(), "state": "done"}
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "115离线正在处理（%s），稍后再点一次即可自动播放"
                                % (wait_msg or "请稍候")}
@@ -2489,7 +3400,7 @@ class Pan115Spider:
                     pick_code, err = self._115_resolve_task_file(task)
                     if pick_code:
                         self._cache_115_file[info_hash] = pick_code
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
             if self.pan115_play_wait > 0:
                 task2, wait_msg = self._115_wait_done_task(
                     info_hash, timeout=self.pan115_play_wait)
@@ -2499,7 +3410,7 @@ class Pan115Spider:
                         self._cache_115_file[info_hash] = pick_code
                         self._cache_115_task[info_hash] = {
                             "ts": time.time(), "state": "done"}
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "115离线下载中（%s），稍后再点一次即可自动播放"
                                % (wait_msg or "请稍候")}
@@ -2533,7 +3444,7 @@ class Pan115Spider:
                         self._cache_115_file[info_hash] = pick_code
                         with self._offline_lock:
                             self._offline_pending.discard(info_hash)
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
                 with self._offline_lock:
                     self._offline_pending.discard(info_hash)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -2556,7 +3467,7 @@ class Pan115Spider:
                         self._cache_115_file[info_hash] = pick_code
                         self._cache_115_task[info_hash] = {
                             "ts": time.time(), "state": "done"}
-                        return self._115_play_pickcode(pick_code, info_hash)
+                        return self._115_play_or_reoffline(pick_code, info_hash, magnet)
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "已提交115离线，正在下载中（%s），"
                                "稍后再点一次即可自动播放"
@@ -2675,7 +3586,9 @@ class Pan115Spider:
                 self._cache_115_task[h] = {"ts": now, "state": "done",
                                            "pct": 100, "msg": "完成"}
                 try:
-                    self._115_play_pickcode(pick_code, h)
+                    # 后台监控/预热下载完成只预热直链，不参与"删上一部"：
+                    # 否则下一集在后台下完，正在看的那集就被删了。
+                    self._115_play_pickcode(pick_code, h, remember=False)
                 except Exception:
                     pass
             elif age < PAN115_RESOLVE_MAX_AGE:
@@ -2732,7 +3645,9 @@ _api_cache_max = 200
 
 BATCH_PAGES = 8
 BATCH_SIZE = min(PER_PAGE * BATCH_PAGES, 100)
-PREFETCH_BATCHES = 3
+PAGES_AHEAD = 8
+PREFETCH_BATCHES = 4
+WARMUP_BATCHES = 4
 DISK_CACHE_DIR = os.path.join("/tmp", "niuc_wp_cache")
 DISK_CACHE_TTL = 3600
 _inflight_lock = threading.Lock()
@@ -3075,33 +3990,45 @@ def build_detail(post):
 _warmup_done = set()
 
 def warmup_all():
+    # 缓存过期后允许再次预热，避免长期运行(App不重启)时缓存失效后又变慢
     try:
-        if not getattr(warmup_all, "ran", False):
-            warmup_all.ran = True
-        else:
+        ts = getattr(warmup_all, "ts", 0)
+        if time.time() - ts < max(60, LIST_CACHE_TTL - 60):
             return
+        warmup_all.ts = time.time()
     except Exception:
         return
 
     def _job(tid, batches):
-        for b in batches:
+        # 每个分类内再并发拉取各批，缩短首批加载与翻页等待
+        if ThreadPoolExecutor is None:
+            for b in batches:
+                try:
+                    _fetch_batch(tid, b)
+                except Exception:
+                    pass
+            return
+        ex = ThreadPoolExecutor(max_workers=min(len(batches), 8))
+
+        def _one(bb):
             try:
-                _fetch_batch(tid, b)
+                _fetch_batch(tid, bb)
             except Exception:
                 pass
+        for b in batches:
+            ex.submit(_one, b)
+        threading.Thread(target=lambda: ex.shutdown(wait=True),
+                         daemon=True).start()
 
+    # 每分类预热前 WARMUP_BATCHES 批（覆盖前 WARMUP_BATCHES*BATCH_PAGES 页），
+    # 让用户滑到底翻页时基本都命中缓存，不再现等网络。
+    batches = list(range(max(1, WARMUP_BATCHES)))
     jobs = []
-    jobs.append((CAT_ID, [0]))
+    jobs.append((CAT_ID, batches))
     for tid in TAG_IDS:
-        jobs.append((tid, [0]))
-    if ThreadPoolExecutor is None:
-        for tid, batches in jobs:
-            threading.Thread(target=_job, args=(tid, batches), daemon=True).start()
-        return
-    ex = ThreadPoolExecutor(max_workers=min(len(jobs), 8))
-    for tid, batches in jobs:
-        ex.submit(_job, tid, batches)
-    threading.Thread(target=lambda: ex.shutdown(wait=True), daemon=True).start()
+        jobs.append((tid, batches))
+    for tid, bs in jobs:
+        threading.Thread(target=_job, args=(tid, bs), daemon=True).start()
 
 def home_list():
     out, seen = [], set()
@@ -3148,6 +4075,12 @@ def category_data(tid, page=1, extend=None, filter=None, prefetch=True):
 
     start = sub * PER_PAGE
     chunk = posts[start:start + PER_PAGE]
+    if not chunk:
+        # 切片为空：按当前页逐页取一次，避免空列表被 TVBox 当成"没有更多"
+        try:
+            chunk = _posts(_cat_params(tid, page - 1, PER_PAGE))
+        except Exception:
+            chunk = []
 
     lst, seen = [], set()
     for p in chunk:
@@ -3158,17 +4091,14 @@ def category_data(tid, page=1, extend=None, filter=None, prefetch=True):
         lst.append(post_to_vod(p))
 
     n = len(posts)
-    batch_start = batch_idx * BATCH_PAGES + 1
-    if n >= BATCH_SIZE:
-        pagecount = page + BATCH_PAGES
-    else:
-        pages_in_batch = (n + PER_PAGE - 1) // PER_PAGE
-        pagecount = batch_start + pages_in_batch - 1
+    # 始终留足后继页：pagecount 永远大于当前页，TVBox 不会提前判定到底
+    pagecount = page + PAGES_AHEAD
     result = {
         "page": page,
-        "pagecount": max(pagecount, page),
+        "pagecount": pagecount,
         "limit": PER_PAGE,
-        "total": 0,
+        # total 不能为 0，且与 pagecount*limit 保持一致
+        "total": max(pagecount * PER_PAGE, len(lst) + 1),
         "list": lst,
     }
     if prefetch and n >= BATCH_SIZE:
@@ -3373,8 +4303,9 @@ class Spider:
         try:
             return category_data(tid, page, extend, filter)
         except Exception:
-            return {"page": page, "pagecount": page, "limit": PER_PAGE,
-                "total": 0, "list": []}
+            return {"page": page, "pagecount": page + PAGES_AHEAD,
+                "limit": PER_PAGE,
+                "total": (page + PAGES_AHEAD) * PER_PAGE, "list": []}
 
     def detailContent(self, ids):
         if isinstance(ids, (list, tuple)):
@@ -3520,6 +4451,21 @@ class Spider:
                     'url': pid, 'header': header}
 
             if pid.startswith('http'):
+                # 关键：播放器常把脚本上次返回的网盘 CDN 直链缓存下来，
+                # 下次点播直接拿这条 http 地址，绕过 playerContent 的网盘分支，
+                # 删除链一次都不触发。这里识别 115/光鸭 直链并补上"记本集/删上一部"。
+                try:
+                    p115 = getattr(self, 'p115', None)
+                    if p115 is not None and '115cdn.net' in pid:
+                        p115.note_from_cdn_url(pid)
+                except Exception:
+                    pass
+                try:
+                    pgy = getattr(self, 'pgy', None)
+                    if pgy is not None and 'guangyacdn.com' in pid:
+                        pgy.note_from_cdn_url(pid)
+                except Exception:
+                    pass
                 r = {'parse': 0, 'jx': 0, 'playUrl': '',
                     'url': pid, 'header': header}
                 if '.m3u8' in pid:
@@ -3688,9 +4634,23 @@ class Spider:
         used = set()
         for it in items:
             label = self._p6_eps_label(it, used)
-            pc = file_cache.get(str(it.get('hash') or '').lower())
+            hl = str(it.get('hash') or '').lower()
+            pc = file_cache.get(hl)
             if pc:
-                eps.append('%s$%s%s' % (label, PAN115_FILE_PREFIX, pc))
+                # 把 pickcode -> hash 记下来，播放时才能找回 fid 触发删除
+                try:
+                    self.p115._115_pc_hash[str(pc)] = hl
+                except Exception:
+                    pass
+                # 关键：把 hash 直接内嵌进播放地址（pan115f:<pc>@<hash>）。
+                # 否则播放时只能靠 _115_hash_of_pc 反查，而"刚离线完、还没播过"
+                # 的集数磁盘缓存里没有这条映射，反查得到空 hash，
+                # _note_115_played 会直接 return，整条删除链路又被短路。
+                if hl:
+                    eps.append('%s$%s%s@%s'
+                               % (label, PAN115_FILE_PREFIX, pc, hl))
+                else:
+                    eps.append('%s$%s%s' % (label, PAN115_FILE_PREFIX, pc))
             else:
                 b64 = base64.b64encode(
                     str(it.get('magnet') or '').encode('utf-8')
@@ -3797,3 +4757,1094 @@ class Spider:
                 break
         except Exception:
             pass
+
+try:
+    import ssl as _gy_ssl
+    _GY_CTX = _gy_ssl.create_default_context()
+    _GY_CTX.check_hostname = False
+    _GY_CTX.verify_mode = _gy_ssl.CERT_NONE
+except Exception:
+    _GY_CTX = None
+
+GY_CLIENT_ID = "aMe-8VSlkrbQXpUR"
+GY_BASE = "https://api.guangyapan.com"
+GY_TOKEN_URL = "https://account.guangyapan.com/v1/auth/token"
+GY_CLOUD_DIR = "来自：云添加"
+OFF_PREFIX_GY = "http://gyoff/"
+GY_FILE_PREFIX = "gyf:"
+GY_VIDEO_EXT = (".mp4", ".mkv", ".avi", ".flv", ".ts", ".mov", ".rmvb",
+                ".wmv", ".m3u8", ".iso", ".webm", ".m4v")
+GY_SUBMIT_COOLDOWN = 8
+GY_FAILED_TTL = 60
+GY_TASK_WAIT_MAX = 45
+GY_RESOLVE_MAX_AGE = 600
+GY_MONITOR_IDLE = 10.0
+GY_MONITOR_BUSY = 3.0
+GY_MONITOR_MAX_AGE = 7200
+GY_BIG_VIDEO = 50 * 1024 * 1024
+GY_DELAY_DELETE = 0
+GY_TASK_ACTIVE_WINDOW = 600
+
+GY_TASK_STATE = {0: "queued", 1: "downloading", 2: "done",
+                 3: "failed", 4: "canceled", 5: "partial"}
+GY_TASK_STATE_CN = {0: "排队中", 1: "云下载中", 2: "已完成",
+                    3: "已失败", 4: "已取消", 5: "部分完成"}
+
+def _gy_log(*a):
+    try:
+        print("[gy]", *a)
+    except Exception:
+        pass
+
+def _gy_http(url, method="POST", body=None, headers=None, timeout=30):
+    hdrs = dict(headers or {})
+    hdrs.setdefault("referer", "https://www.guangyapan.com/")
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        if _GY_CTX is not None:
+            with urllib.request.urlopen(req, timeout=timeout, context=_GY_CTX) as r:
+                return r.getcode(), r.read().decode("utf-8", "ignore")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.getcode(), r.read().decode("utf-8", "ignore")
+    except Exception as e:
+        _gy_log("HTTP ERR", str(e)[:120])
+        return 0, ""
+
+def _gy_magnet_hash(magnet):
+    m = re.search(r"btih:([A-Za-z0-9]{32,40})", magnet or "", re.I)
+    if m:
+        return m.group(1).lower()
+    m = re.search(r"\|([0-9A-Fa-f]{32})\|", magnet or "")
+    return m.group(1).lower() if m else ""
+
+class PanGuangyaSpider(object):
+
+    def __init__(self):
+        self.refresh_token = GY_TOKEN
+        self.access_token = ""
+        self.expire_at = 0
+        self.enable_offline_gy = True
+        self.gy_timeout = 120
+        self.gy_play_wait = 25
+        self.gy_poll_interval = 1.5
+        self.gy_save_dir = ""
+        self.gy_delay_delete = GY_DELAY_DELETE
+        self.gy_device = ""
+        self._hist_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._token_lock = threading.Lock()
+        self._last_refresh = 0.0
+        self._cache_file = {}
+        self._cache_url = {}
+        self._cache_task = {}
+        # CDN 直链 fid( opaque ) -> 本部文件夹 fid/hash：播放器常把脚本返回的直链
+        # 缓存下来下次直接点播，绕过 gyf:/gyoff: 分支导致删除链不触发（115 早已踩过
+        # 同样的坑，见 note_from_cdn_url）。生成直链时记下映射，回来时反查补触发。
+        self._cache_cdn = {}
+        self._cache_dir = ("", 0.0)
+        self._last_submit = {}
+        self._pending = set()
+        self._offline_lock = threading.RLock()
+        self._monitor_thread = None
+        self._monitor_stop = False
+        self._monitor_lock = threading.Lock()
+        self.enable_offline_monitor = True
+
+    def getName(self):
+        return "光鸭盘"
+
+    def getDependence(self):
+        return []
+
+    def init(self, extend=""):
+        try:
+            if isinstance(extend, str) and extend.strip().startswith("{"):
+                extend = json.loads(extend)
+        except Exception:
+            extend = {}
+        if not isinstance(extend, dict):
+            extend = {}
+        gy = extend.get("guangya") if isinstance(extend.get("guangya"), dict) else {}
+        self.refresh_token = (
+            _to_text(extend.get("guangyaToken") or extend.get("gy_token")
+                     or gy.get("refresh_token") or gy.get("token"))
+            or os.environ.get("GUANGYA_REFRESH_TOKEN") or GY_TOKEN)
+        self.gy_save_dir = _to_text(
+            extend.get("gySaveDir") or extend.get("gy_save_dir")
+            or gy.get("saveDir"))
+        if "enableOfflineGuangya" in extend:
+            self.enable_offline_gy = bool(extend["enableOfflineGuangya"])
+        if "gyTimeout" in extend:
+            try:
+                self.gy_timeout = max(10, min(600, int(extend["gyTimeout"])))
+            except Exception:
+                pass
+        self.gy_device = _to_text(extend.get("gyDevice")
+                                  or extend.get("gy_device"))
+        if "gyDelayDelete" in extend:
+            try:
+                self.gy_delay_delete = max(0, min(86400, int(extend["gyDelayDelete"])))
+            except Exception:
+                pass
+        if "gyPlayWait" in extend:
+            try:
+                self.gy_play_wait = max(0, min(120, int(extend["gyPlayWait"])))
+            except Exception:
+                pass
+
+    def _refresh(self, force=False):
+        with self._token_lock:
+            now = time.time()
+            if not force and self.access_token and now < self.expire_at - 300:
+                return self.access_token
+            if not self.refresh_token:
+                return ""
+            st, txt = _gy_http(GY_TOKEN_URL, "POST", {
+                "client_id": GY_CLIENT_ID,
+                "grant_type": "refresh_token",
+                "refresh_token": self.refresh_token,
+            }, timeout=25)
+            try:
+                d = json.loads(txt)
+            except Exception:
+                return ""
+            at = d.get("access_token") or ""
+            if not at:
+                _gy_log("刷新token失败", st, txt[:160])
+                return ""
+            self.access_token = at
+            self.expire_at = now + int(d.get("expires_in") or 7200)
+            return at
+
+    def post(self, path, body, timeout=30):
+        at = self._refresh()
+        if not at:
+            return {"code": 401, "msg": "光鸭token无效"}
+        hdrs = {"Authorization": "Bearer " + at}
+        st, txt = _gy_http(GY_BASE + path, "POST", body, hdrs, timeout)
+        try:
+            d = json.loads(txt)
+        except Exception:
+            return {"code": -1, "msg": "响应解析失败"}
+        if d.get("code") in (401, 10001, 117) or st == 401:
+            at = self._refresh(force=True)
+            if at:
+                st, txt = _gy_http(GY_BASE + path, "POST", body,
+                                   {"Authorization": "Bearer " + at}, timeout)
+                try:
+                    d = json.loads(txt)
+                except Exception:
+                    pass
+        return d
+
+    def _children(self, parent_id):
+        d = self.post("/userres/v1/file/get_file_list", {
+            "pageSize": 999, "orderBy": 3, "sortType": 1,
+            "parentId": parent_id, "page": 0})
+        return (d.get("data") or {}).get("list", []) or []
+
+    def _cloud_dir(self, force=False):
+        if self.gy_save_dir:
+            return self.gy_save_dir
+        now = time.time()
+        fid, exp = self._cache_dir
+        if fid and not force and now < exp:
+            return fid
+        try:
+            for f in self._children(""):
+                if _to_text(f.get("fileName")) == GY_CLOUD_DIR:
+                    fid = _to_text(f.get("fileId"))
+                    break
+        except Exception:
+            return self._cache_dir[0]
+        if fid:
+            self._cache_dir = (fid, now + 1800)
+        return fid or self._cache_dir[0]
+
+    def _tasks(self, task_ids=None, pages=4, page_size=100):
+        if task_ids:
+            ids = [str(x) for x in task_ids if x]
+            if not ids:
+                return []
+            d = self.post("/cloudcollection/v1/list_task",
+                          {"taskIds": ids}, timeout=25)
+            return (d.get("data") or {}).get("list") or []
+        out, cur = [], ""
+        for _ in range(max(1, pages)):
+            body = {"pageSize": page_size}
+            if cur:
+                body["cursor"] = cur
+            d = self.post("/cloudcollection/v1/list_task", body, timeout=25)
+            data = d.get("data") or {}
+            lst = data.get("list") or []
+            out.extend(lst)
+            cur = _to_text(data.get("cursor"))
+            if not lst or not cur or not data.get("hasMore"):
+                break
+        return out
+
+    @staticmethod
+    def _task_hash(t):
+        return _gy_magnet_hash(_to_text((t or {}).get("res")))
+
+    @staticmethod
+    def _task_state(t):
+        if not isinstance(t, dict):
+            return "none"
+        if t.get("fileDeleted"):
+            return "deleted"
+        return GY_TASK_STATE.get(_safe_int(t.get("status"), -1), "unknown")
+
+    def _find_task(self, h, fresh=False):
+        # fresh=True 时跳过 _cache_task 里的旧 taskId，直接按 hash 实时查当前
+        # 最新任务（对应 115 _find_task_safe(h, ttl=0) 强制穿透缓存）。
+        # 重复添加相同片子时，缓存里的旧 taskId 会指向已被删除的旧文件夹，
+        # 拿到旧 fid 就会 cur==last 于是一部都不删。
+        if not h:
+            return None
+        tid = ""
+        if not fresh:
+            t = self._cache_task.get(h)
+            if isinstance(t, dict):
+                tid = _to_text(t.get("taskId"))
+        if tid:
+            for x in self._tasks(task_ids=[tid]):
+                if _to_text(x.get("taskId")) == tid and not x.get("fileDeleted"):
+                    return x
+        hits = [x for x in self._tasks() if self._task_hash(x) == h]
+        if not hits:
+            return None
+        alive = [x for x in hits if not x.get("fileDeleted")]
+        cand = alive or hits
+        cand.sort(key=lambda x: _safe_int(x.get("createTime"), 0), reverse=True)
+        for x in cand:
+            if _safe_int(x.get("status"), -1) in (2, 5, 0, 1):
+                return x
+        return cand[0]
+
+    def _task_files(self, t):
+        fid = _to_text((t or {}).get("fileId"))
+        if not fid:
+            return [], ""
+        if not t.get("isDir"):
+            nm = _to_text(t.get("fileName"))
+            return ([{"fid": fid, "name": nm,
+                      "size": _safe_int(t.get("totalSize"), 0),
+                      "mime": "", "ext": os.path.splitext(nm)[1].lower()}], fid)
+        try:
+            return self._list_dir_files(fid), fid
+        except Exception:
+            return [], fid
+
+    def _task_videos(self, t):
+        files, fid = self._task_files(t)
+        videos = [f for f in files if self._is_video_file(f)]
+        videos.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
+        return fid, videos, files
+
+    def _resolve(self, link):
+        d = self.post("/cloudcollection/v1/resolve_res", {"url": link}, timeout=45)
+        if d.get("code") not in (None, 0, 200):
+            return None
+        data = d.get("data") or {}
+        rt = data.get("resType")
+        name, idx, expected = "", [], 1
+        if rt == 1:
+            subs = (data.get("btResInfo") or {}).get("subfiles") or []
+            name = (data.get("btResInfo") or {}).get("fileName") or ""
+            idx = []
+            for s in subs:
+                fi = s.get("fileIndex")
+                idx.append(int(fi) if fi is not None else 0)
+            expected = max(1, len(subs))
+        elif rt == 3:
+            name = (data.get("emuleResInfo") or {}).get("fileName") or ""
+        else:
+            return None
+        return {"name": name, "indexes": idx, "expected": expected, "link": link}
+
+    def _create_task(self, resolved, parent_id):
+        d = self.post("/cloudcollection/v1/create_task", {
+            "fileIndexes": resolved["indexes"],
+            "url": resolved["link"],
+            "parentId": parent_id,
+            "newName": resolved["name"],
+        }, timeout=45)
+        tid = (d.get("data") or {}).get("taskId") or ""
+        if not tid:
+            _gy_log("创建云下载任务失败", str(d)[:200])
+        return _to_text(tid)
+
+    def _list_dir_files(self, parent_id, depth=0, max_depth=6):
+        out = []
+        if depth > max_depth:
+            return out
+        try:
+            children = self._children(parent_id)
+        except Exception:
+            return out
+        for f in children:
+            nm = _to_text(f.get("fileName"))
+            fid = _to_text(f.get("fileId"))
+            res_type = str(f.get("resType"))
+            ext = _to_text(f.get("ext"))
+            size = int(f.get("fileSize") or f.get("size") or 0)
+            is_dir = (res_type == "2" or (not ext and not size))
+            if is_dir:
+                out.extend(self._list_dir_files(fid, depth + 1, max_depth))
+            else:
+                mime = _to_text(f.get("mimeType") or f.get("mineType"))
+                out.append({
+                    "fid": fid, "name": nm, "size": size,
+                    "mime": mime, "ext": ext,
+                })
+        return out
+
+    @staticmethod
+    def _is_video_file(f):
+        nm = (f.get("name") or "").lower()
+        mime = (f.get("mime") or "").lower()
+        size = int(f.get("size") or 0)
+        return ("video" in mime or nm.endswith(GY_VIDEO_EXT)
+                or size > 5 * 1024 * 1024)
+
+    def _open_url(self, fid):
+        hit = self._cache_url.get(fid)
+        if hit and time.time() < hit[1]:
+            self._note_cdn_link(hit[0], fid)
+            return hit[0]
+        d = self.post("/userres/v1/get_res_download_url", {"fileId": fid})
+        url = (d.get("data") or {}).get("signedURL") or ""
+        if url:
+            self._cache_url[fid] = (url, time.time() + 1200)
+            self._note_cdn_link(url, fid)
+        return url
+
+    def _result(self, url, msg=""):
+        r = {"parse": 0, "jx": 0, "url": url or "",
+             "header": {"User-Agent": "Mozilla/5.0", "Referer": "https://www.guangyapan.com/"}}
+        if msg:
+            r["msg"] = msg
+        return r
+
+    def _hist_tag(self):
+        if self.gy_device:
+            return re.sub(r"[^0-9A-Za-z_-]", "", self.gy_device)[:16] or "dev"
+        try:
+            import socket as _sk
+            return hashlib.md5(_sk.gethostname().encode("utf-8")).hexdigest()[:8]
+        except Exception:
+            return "dev"
+
+    def _hist_path(self):
+        try:
+            return os.path.join(tempfile.gettempdir(),
+                                ".niucav_gy_hist_%s.json" % self._hist_tag())
+        except Exception:
+            return ""
+
+    def _load_state(self):
+        p = self._hist_path()
+        if not p:
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_state(self, st):
+        p = self._hist_path()
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8") as fp:
+                json.dump(st, fp)
+        except Exception:
+            pass
+
+    # ---------- CDN 直链 -> 文件夹 fid 映射（照抄 115 note_from_cdn_url 的思路） ----------
+    def _gy_cdn_path(self):
+        try:
+            return os.path.join(tempfile.gettempdir(),
+                                ".niucav_gy_cdn_%s.json" % self._hist_tag())
+        except Exception:
+            return ""
+
+    def _gy_cdn_load(self):
+        p = self._gy_cdn_path()
+        if not p:
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _gy_cdn_save(self, data):
+        p = self._gy_cdn_path()
+        if not p:
+            return
+        try:
+            with open(p, "w", encoding="utf-8") as fp:
+                json.dump(data, fp)
+        except Exception:
+            pass
+
+    def _gy_cdn_get(self, fid):
+        fid = _to_text(fid)
+        if not fid:
+            return None
+        rec = self._cache_cdn.get(fid)
+        if rec:
+            return rec
+        rec = self._gy_cdn_load().get(fid)
+        if isinstance(rec, dict):
+            self._cache_cdn[fid] = rec
+            return rec
+        return None
+
+    def _gy_cdn_put(self, fid, rec):
+        fid = _to_text(fid)
+        if not fid or not isinstance(rec, dict):
+            return
+        self._cache_cdn[fid] = rec
+        try:
+            data = self._gy_cdn_load()
+            data[fid] = rec
+            if len(data) > 200:
+                data = dict(sorted(
+                    data.items(),
+                    key=lambda kv: _safe_int((kv[1] or {}).get("ts"), 0),
+                    reverse=True)[:200])
+            self._gy_cdn_save(data)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _gy_fid_of_cdn_url(url):
+        """从光鸭 CDN 直链里抠出 fid。
+        直链形如 https://sh03-httpdown.guangyacdn.com/download/?fid=<opaque>&...&f=<size>
+        播放器常把解析好的直链缓存进播放列表，下次点播直接拿这条 http 地址，
+        不再回脚本 → 删除链永远不触发。"""
+        u = _to_text(url)
+        if not u or "guangyacdn.com" not in u:
+            return ""
+        try:
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(u).query)
+            return _to_text((q.get("fid") or [""])[0])
+        except Exception:
+            return ""
+
+    def _note_cdn_link(self, url, numeric_fid, folder_fid="", h=""):
+        """生成直链时记下 opaque fid -> 本部文件夹 fid/hash。"""
+        try:
+            opaque = self._gy_fid_of_cdn_url(url)
+            if not opaque:
+                return
+            folder = _to_text(folder_fid)
+            hh = _to_text(h)
+            # 调用方没给 folder/h 时，从内存缓存反查（同进程内 _play_task 会补传）
+            if not folder or not hh:
+                for k, v in list(self._cache_file.items()):
+                    if isinstance(v, dict) and \
+                            _to_text(v.get("fid")) == _to_text(numeric_fid):
+                        hh = hh or _to_text(k)
+                        t = self._cache_task.get(k)
+                        if isinstance(t, dict):
+                            folder = folder or _to_text(t.get("fid"))
+                        break
+            self._gy_cdn_put(opaque, {"file": _to_text(numeric_fid),
+                                      "folder": folder, "h": hh,
+                                      "ts": int(time.time())})
+        except Exception:
+            pass
+
+    def _gy_find_by_size(self, size):
+        """兜底：按直链里的 f=<体积> 在云添加目录反查所属文件夹（跨进程且无映射时）。"""
+        try:
+            size = int(size)
+            if size <= 0:
+                return None
+            parent = self._cloud_dir()
+            if not parent:
+                return None
+            for f in self._children(parent):
+                ffid = _to_text(f.get("fileId"))
+                if not ffid:
+                    continue
+                for vf in self._list_dir_files(ffid):
+                    if int(vf.get("size") or 0) == size:
+                        return {"folder": ffid, "h": "", "file": vf.get("fid", "")}
+        except Exception:
+            pass
+        return None
+
+    def note_from_cdn_url(self, url):
+        """播放器拿缓存的光鸭直链回来点播时，补触发删除链（与 115 同名方法对齐）。
+        返回 True 表示成功记下本集并触发了删上一部。"""
+        try:
+            opaque = self._gy_fid_of_cdn_url(url)
+            if not opaque:
+                return False
+            rec = self._gy_cdn_get(opaque)
+            if not rec:
+                # 没映射（例如老进程生成的直链）：按体积反查一次
+                from urllib.parse import urlparse, parse_qs
+                size = _to_text((parse_qs(urlparse(url).query).get("f") or [""])[0])
+                if size:
+                    rec = self._gy_find_by_size(size)
+                    if rec:
+                        self._gy_cdn_put(opaque, dict(rec, ts=int(time.time())))
+            if not rec:
+                return False
+            folder = _to_text(rec.get("folder"))
+            hh = _to_text(rec.get("h"))
+            if not folder and not hh:
+                return False
+            # 走统一入口：按 hash 实时查当前任务取真实文件夹 fid，
+            # 避免静态映射里的旧 folder 与 last 相同导致 cur==last 不删。
+            self._note_gy_played(hh, folder)
+            return True
+        except Exception:
+            return False
+
+    def _note_gy_played(self, h="", fallback_fid="", name=""):
+        """记住本次播放所属文件夹的真实 fid 并排删上一部——完整照抄 115 的
+        _note_115_played：所有播放路径（正常播放/缓存命中/CDN 直链回调）统一
+        从这里走，按 hash 实时查【当前最新任务】取 file_id（整个文件夹一起删），
+        而不是按 hash 读 _cache_file/_cache_task 里的旧 fid。
+        重复视频 hash 相同就拿到旧 fid、cur==last 于是一部都不删——这正是 115
+        注释里记录、并已修复的坑；光鸭原来没有这一步，这里补齐。
+
+        取 fid 的优先级（与 115 一致）：
+          ① 按 hash 实时查当前最新任务，从任务对象直接取 fileId（整部一起删）；
+          ② 查不到再用调用方传进来的实时 fid（如 CDN 映射/体积反查结果）；
+          ③ 最后退回本地缓存（仅兜底）。"""
+        h = _to_text(h).lower()
+        if not h:
+            if fallback_fid:
+                self._remember(fallback_fid, "")
+            return
+        cur = ""
+        nm = _to_text(name)
+        # ① 按 hash 实时查当前最新任务（穿透缓存），取文件夹 fileId
+        try:
+            task = self._find_task(h, fresh=True)
+            if isinstance(task, dict):
+                cur = _to_text(task.get("fileId"))
+                nm = nm or _to_text(task.get("fileName"))
+        except Exception:
+            cur = ""
+        # ② 查不到用调用方传进来的实时 fid
+        if not cur:
+            cur = _to_text(fallback_fid)
+        # ③ 最后退回本地缓存（旧行为，仅兜底）
+        if not cur:
+            t0 = self._cache_task.get(h)
+            if isinstance(t0, dict):
+                cur = _to_text(t0.get("fid"))
+        if not cur:
+            cf = self._cache_file.get(h)
+            if isinstance(cf, dict):
+                cur = _to_text(cf.get("fid"))
+        if not cur:
+            return
+        self._remember(cur, h)
+
+    def _remember(self, fid, h=""):
+        cur = _to_text(fid)
+        if not cur:
+            return
+        delay = max(0, _safe_int(getattr(self, "gy_delay_delete",
+                                         GY_DELAY_DELETE), GY_DELAY_DELETE))
+        try:
+            with self._hist_lock:
+                st = self._load_state()
+                pending = [x for x in (st.get("pending") or [])
+                           if isinstance(x, dict)
+                           and _to_text(x.get("fid")) not in ("", cur)]
+                last = _to_text(st.get("last"))
+                if last and last != cur and \
+                        not any(_to_text(x.get("fid")) == last for x in pending):
+                    pending.append({"fid": last,
+                                    "h": _to_text(st.get("last_h")),
+                                    "due": int(time.time()) + delay})
+                self._save_state({"last": cur,
+                                  "last_h": _to_text(h),
+                                  "pending": pending[:10]})
+        except Exception:
+            pass
+        # 换片即删：默认 delay=0，播下一部就把上一部同步删掉，
+        # 不再指望在短进程里活不到的后台线程。
+        self._flush(force=delay <= 0)
+        if delay > 0:
+            try:
+                threading.Thread(target=self._flush_later,
+                                 args=(delay,), daemon=True).start()
+            except Exception:
+                pass
+
+    def _flush_later(self, delay):
+        try:
+            time.sleep(delay + 1)
+        except Exception:
+            return
+        self._flush()
+
+    def _flush(self, force=False):
+        due = []
+        try:
+            with self._hist_lock:
+                st = self._load_state()
+                pending = [x for x in (st.get("pending") or [])
+                           if isinstance(x, dict)]
+                now = time.time()
+
+                def _expired(x):
+                    return force or _safe_int(x.get("due")) <= now
+
+                due = [x for x in pending if _expired(x)]
+                if due:
+                    _due_ids = {id(y) for y in due}
+                    st["pending"] = [x for x in pending
+                                     if id(x) not in _due_ids]
+                    self._save_state(st)
+        except Exception:
+            return 0
+        n, done, retry = 0, set(), []
+        for x in due:
+            fid = _to_text(x.get("fid"))
+            if not fid or fid in done:
+                continue
+            done.add(fid)
+            try:
+                self.post("/userres/v1/file/delete_file",
+                          {"fileIds": [fid]}, timeout=30)
+            except Exception:
+                # 删除失败别直接丢，30 秒后重试，最多 3 次
+                att = _safe_int(x.get("att"), 0) + 1
+                if att < 3:
+                    x["att"] = att
+                    x["due"] = int(time.time()) + 30
+                    retry.append(x)
+                continue
+            n += 1
+            h = _to_text(x.get("h"))
+            if h:
+                self._cache_file.pop(h, None)
+                self._cache_task.pop(h, None)
+        if retry:
+            try:
+                with self._hist_lock:
+                    st2 = self._load_state()
+                    pend = [y for y in (st2.get("pending") or [])
+                            if isinstance(y, dict)]
+                    known = {_to_text(y.get("fid")) for y in pend}
+                    for x2 in retry:
+                        if _to_text(x2.get("fid")) not in known:
+                            pend.append(x2)
+                    st2["pending"] = pend[:10]
+                    self._save_state(st2)
+            except Exception:
+                pass
+        if n:
+            _gy_log("删除上一部", n, "个")
+        return n
+
+    def _play_task(self, h, t):
+        if not isinstance(t, dict):
+            return None
+        fid, videos, files = self._task_videos(t)
+        if not videos:
+            return None
+        self._cache_file["list:" + h] = videos
+        for pick in videos:
+            url = self._open_url(pick.get("fid"))
+            if url:
+                self._cache_file[h] = pick
+                self._cache_task[h] = {"state": "done", "ts": time.time(),
+                                       "taskId": _to_text(t.get("taskId")),
+                                       "fid": fid}
+                # 缓存已就绪，补全 opaque fid -> 本部文件夹 fid 的映射，
+                # 播放器下次直接拿缓存直链点播时才能补触发删除。
+                self._note_cdn_link(url, pick.get("fid"), fid, h)
+                try:
+                    self._note_gy_played(h, fid)
+                except Exception:
+                    pass
+                return self._result(url)
+        return None
+
+    def submit_and_play(self, magnet, want_index=0, wait=None):
+        h = _gy_magnet_hash(magnet)
+        if not h:
+            return self._result("", "无法从磁力解析 hash")
+        wait = self.gy_play_wait if wait is None else wait
+
+        if self.enable_offline_monitor:
+            self._gy_start_monitor()
+
+        cached = self._cache_file.get(h)
+        if cached:
+            url = self._open_url(cached.get("fid"))
+            if url:
+                try:
+                    # 走统一入口：按 hash 实时查当前任务取真实文件夹 fid，
+                    # 绝不再用 _cache_file[h]/_cache_task[h] 里的旧 fid，
+                    # 否则重复片子 hash 相同拿到旧 fid、cur==last 一部都不删。
+                    _t1 = self._cache_task.get(h)
+                    _tfid = _to_text((_t1 or {}).get("fid")) \
+                        if isinstance(_t1, dict) else ""
+                    self._note_gy_played(h, _tfid or cached.get("fid"))
+                except Exception:
+                    pass
+                return self._result(url)
+            self._cache_file.pop(h, None)
+
+        t0 = self._cache_task.get(h)
+        if isinstance(t0, dict) and t0.get("state") == "failed" \
+                and time.time() - t0.get("ts", 0) < GY_FAILED_TTL:
+            return self._result("", "光鸭云下载失败: %s" % (t0.get("msg") or "稍后重试"))
+
+        task = self._find_task(h)
+        state = self._task_state(task)
+        tid = _to_text((task or {}).get("taskId"))
+
+        if state in ("done", "partial"):
+            r = self._play_task(h, task)
+            if r:
+                return r
+            if state == "done":
+                return self._result("", "光鸭云下载已完成，但取直链失败，请稍后重试")
+            return self._result("", "光鸭云下载部分完成，暂未找到可播放的视频，稍后再试")
+        elif state in ("queued", "downloading"):
+            prog = _safe_int((task or {}).get("progress"), 0)
+            self._cache_task[h] = {"state": "downloading", "ts": time.time(),
+                                   "taskId": tid}
+            if wait > 0:
+                r = self._gy_wait_task(h, tid, timeout=wait)
+                if r:
+                    return r
+                t1 = self._cache_task.get(h)
+                if isinstance(t1, dict) and t1.get("state") == "failed":
+                    return self._result("", "光鸭云下载失败: %s"
+                                             % (t1.get("msg") or "稍后重试"))
+            label = GY_TASK_STATE_CN.get(_safe_int((task or {}).get("status"), 0), "云下载中")
+            if prog:
+                return self._result("", "光鸭%s %d%%，稍后再点一次即可播放" % (label, prog))
+            return self._result("", "光鸭%s，稍后再点一次即可播放" % label)
+        elif state == "failed":
+            msg = GY_TASK_STATE_CN.get(3, "已失败")
+            self._cache_task[h] = {"state": "failed", "ts": time.time(),
+                                   "msg": msg, "taskId": tid}
+            return self._result("", "光鸭云下载失败（%s），%d 秒后可重新提交"
+                                     % (msg, GY_FAILED_TTL))
+
+        now = time.time()
+        if now - self._last_submit.get(h, 0) < GY_SUBMIT_COOLDOWN:
+            return self._result("", "刚提交过光鸭云下载，请稍后再点一次")
+
+        with self._offline_lock:
+            inflight = h in self._pending
+            if not inflight:
+                self._pending.add(h)
+        if inflight:
+            if wait > 0:
+                r = self._gy_wait_task(h, "", timeout=wait)
+                if r:
+                    return r
+            return self._result("", "光鸭云下载正在提交中，稍后再点一次")
+
+        try:
+            resolved = self._resolve(magnet)
+            if not resolved:
+                self._cache_task[h] = {"state": "failed", "ts": time.time(),
+                                       "msg": "磁力无法解析"}
+                return self._result("", "光鸭无法解析该磁力（资源不存在或格式不支持）")
+            parent = self._cloud_dir()
+            tid = self._create_task(resolved, parent)
+            self._last_submit[h] = now
+            self._cache_task[h] = {"state": "submitted", "ts": now,
+                                   "taskId": tid}
+            _gy_log("已提交云下载", h[:10], "taskId=", tid,
+                    "expected=", resolved.get("expected"), "dir=", parent)
+        except Exception as e:
+            self._cache_task[h] = {"state": "failed", "ts": time.time(),
+                                   "msg": str(e)[:60]}
+            return self._result("", "提交光鸭云下载失败: %s" % str(e)[:80])
+        finally:
+            with self._offline_lock:
+                self._pending.discard(h)
+
+        if wait > 0:
+            r = self._gy_wait_task(h, tid, timeout=wait)
+            if r:
+                return r
+            t1 = self._cache_task.get(h)
+            if isinstance(t1, dict) and t1.get("state") == "failed":
+                return self._result("", "光鸭云下载失败: %s"
+                                         % (t1.get("msg") or "稍后重试"))
+        return self._result("", "已提交光鸭云下载，稍后再点一次即可播放")
+
+    def _gy_wait_task(self, h, tid, timeout=None):
+        budget = self.gy_timeout if timeout is None else max(0, int(timeout))
+        deadline = time.time() + budget
+        while True:
+            task = None
+            if tid:
+                for x in self._tasks(task_ids=[tid]):
+                    if _to_text(x.get("taskId")) == _to_text(tid):
+                        task = x
+                        break
+            if task is None:
+                task = self._find_task(h)
+            state = self._task_state(task)
+            if state in ("done", "partial"):
+                r = self._play_task(h, task)
+                if r:
+                    return r
+                if state == "done":
+                    return None
+            elif state in ("failed", "canceled", "deleted"):
+                self._cache_task[h] = {"state": "failed", "ts": time.time(),
+                                       "msg": GY_TASK_STATE_CN.get(
+                                           _safe_int((task or {}).get("status"), 3), "任务异常"),
+                                       "taskId": _to_text((task or {}).get("taskId"))}
+                return None
+            if time.time() >= deadline:
+                return None
+            time.sleep(self.gy_poll_interval)
+
+    def _gy_start_monitor(self):
+        if not self.enable_offline_monitor:
+            return
+        with self._monitor_lock:
+            th = self._monitor_thread
+            if th is not None and th.is_alive():
+                return
+            self._monitor_stop = False
+            th = threading.Thread(target=self._gy_monitor_loop,
+                name="gy-cloud-monitor", daemon=True)
+            self._monitor_thread = th
+            th.start()
+
+    def _gy_monitor_loop(self):
+        while not self._monitor_stop:
+            try:
+                self._gy_monitor_tick()
+            except Exception:
+                pass
+            time.sleep(self._gy_monitor_interval())
+
+    def _gy_monitor_interval(self):
+        now = time.time()
+        for t in self._cache_task.values():
+            if not isinstance(t, dict):
+                continue
+            if t.get("state") not in ("submitted", "downloading", "resolving"):
+                continue
+            if now - t.get("ts", 0) < 60:
+                return GY_MONITOR_BUSY
+        return GY_MONITOR_IDLE
+
+    def _gy_monitor_tick(self):
+        now = time.time()
+        todo = []
+        for h, t in list(self._cache_task.items()):
+            if not isinstance(t, dict):
+                continue
+            if t.get("state") not in ("submitted", "downloading", "resolving"):
+                continue
+            if now - t.get("ts", 0) > GY_MONITOR_MAX_AGE:
+                self._cache_task.pop(h, None)
+                continue
+            todo.append((h, t))
+        if not todo:
+            return
+        ids = [_to_text(t.get("taskId")) for _, t in todo if t.get("taskId")]
+        by_id = {}
+        if ids:
+            for x in self._tasks(task_ids=ids):
+                by_id[_to_text(x.get("taskId"))] = x
+        for h, t in todo:
+            try:
+                task = by_id.get(_to_text(t.get("taskId")))
+                if task is None:
+                    task = self._find_task(h)
+                state = self._task_state(task)
+                if state in ("done", "partial"):
+                    if self._play_task(h, task):
+                        continue
+                    self._cache_task[h] = {"ts": t.get("ts", now),
+                        "state": "resolving",
+                        "taskId": _to_text((task or {}).get("taskId"))}
+                elif state in ("failed", "canceled", "deleted"):
+                    self._cache_task[h] = {"ts": now, "state": "failed",
+                        "msg": GY_TASK_STATE_CN.get(
+                            _safe_int((task or {}).get("status"), 3), "任务异常"),
+                        "taskId": _to_text((task or {}).get("taskId"))}
+                elif state in ("queued", "downloading"):
+                    self._cache_task[h] = {"ts": t.get("ts", now),
+                        "state": "downloading",
+                        "taskId": _to_text((task or {}).get("taskId"))}
+                elif now - t.get("ts", 0) > GY_TASK_WAIT_MAX:
+                    self._cache_task[h] = {"ts": now, "state": "failed",
+                        "msg": "任务未创建"}
+            except Exception:
+                continue
+
+    def _try_collect(self, h, wait, fid=None, expected=0):
+        return self._gy_wait_task(h, "", timeout=wait)
+
+    def _ensure_dir(self, hash_hint=""):
+        return self._cloud_dir()
+
+    def play_file(self, fid):
+        url = self._open_url(fid)
+        return self._result(url, "" if url else "光鸭取直链失败，请稍后重试")
+
+    def cached_episodes(self, magnet):
+        h = _gy_magnet_hash(magnet)
+        if not h:
+            return []
+        return list(self._cache_file.get("list:" + h) or [])
+
+    def destroy(self):
+        self._monitor_stop = True
+        self._cache_url.clear()
+        self._cache_file.clear()
+        self._cache_task.clear()
+        self._last_submit.clear()
+        self._pending.clear()
+        self._cache_dir = ("", 0.0)
+
+try:
+    _Spider = Spider
+
+    _orig_init = _Spider.__init__
+    def _gy_init(self, *a, **k):
+        _orig_init(self, *a, **k)
+        try:
+            self.pgy = PanGuangyaSpider()
+        except Exception:
+            self.pgy = None
+    _Spider.__init__ = _gy_init
+
+    _orig_spinit = _Spider.init
+    def _gy_spinit(self, extend="", *a, **k):
+        try:
+            r = _orig_spinit(self, extend, *a, **k)
+        except Exception:
+            r = None
+        try:
+            if getattr(self, "pgy", None) is not None:
+                self.pgy.init(extend)
+        except Exception:
+            pass
+        return r
+    _Spider.init = _gy_spinit
+
+    _orig_attach = _Spider._attach_pans
+    def _gy_attach(self, vod):
+        try:
+            _orig_attach(self, vod)
+        except Exception:
+            pass
+        pgy = getattr(self, "pgy", None)
+        if pgy is None or not getattr(pgy, "enable_offline_gy", False):
+            return
+        play_url = vod.get("vod_play_url") or ""
+        magnets = pick_magnets(str(play_url).replace("$$$", "\n"))
+        items, seen = [], set()
+        for mg in magnets:
+            h = _gy_magnet_hash(mg)
+            if not h or h in seen:
+                continue
+            seen.add(h)
+            items.append({"label": "磁力[%s]" % h[:8], "hash": h, "magnet": mg})
+        if not items:
+            return
+        try:
+            eps = self._pgy_eps(items)
+        except Exception:
+            eps = []
+        if not eps:
+            return
+        froms = [x for x in (vod.get("vod_play_from") or "").split("$$$") if x]
+        urls = [x for x in (vod.get("vod_play_url") or "").split("$$$") if x]
+        pos = len(froms)
+        for i, x in enumerate(froms):
+            if "115" in x:
+                pos = i + 1
+                break
+        froms.insert(pos, "光鸭盘")
+        urls.insert(pos, "#".join(eps))
+        vod["vod_play_from"] = "$$$".join(froms)
+        vod["vod_play_url"] = "$$$".join(urls)
+
+    _Spider._attach_pans = _gy_attach
+
+    def _pgy_eps(self, items):
+        pgy = getattr(self, "pgy", None)
+        if pgy is None or not items:
+            return []
+        eps, used = [], set()
+        for it in items:
+            h = str(it.get("hash") or "")
+            label = "磁力[%s]" % h[:8]
+            n = 2
+            while label in used:
+                label = "磁力[%s](%d)" % (h[:8], n)
+                n += 1
+            used.add(label)
+            b64 = base64.b64encode(
+                str(it.get("magnet") or "").encode("utf-8")).decode("ascii")
+            eps.append("%s$%s%s" % (label, OFF_PREFIX_GY, b64))
+        return eps
+    _Spider._pgy_eps = _pgy_eps
+
+    _orig_player = _Spider.playerContent
+    def _gy_player(self, flag, ids, vipFlags=None):
+        pid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
+        if pid.startswith(OFF_PREFIX_GY):
+            b64 = pid[len(OFF_PREFIX_GY):].strip()
+            try:
+                magnet = base64.b64decode(b64.encode("ascii")).decode("utf-8")
+            except Exception:
+                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭磁力解码失败"}
+            pgy = getattr(self, "pgy", None)
+            if pgy is None:
+                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭未初始化"}
+            return pgy.submit_and_play(magnet)
+        if pid.startswith(GY_FILE_PREFIX):
+            fid = pid[len(GY_FILE_PREFIX):].strip()
+            pgy = getattr(self, "pgy", None)
+            if pgy is None:
+                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭未初始化"}
+            return pgy.play_file(fid)
+        return _orig_player(self, flag, ids, vipFlags)
+    _Spider.playerContent = _gy_player
+
+    _orig_destroy = _Spider.destroy
+    def _gy_destroy(self, *a, **k):
+        try:
+            pgy = getattr(self, "pgy", None)
+            if pgy is not None:
+                pgy.destroy()
+        except Exception:
+            pass
+        try:
+            return _orig_destroy(self, *a, **k)
+        except Exception:
+            return None
+    _Spider.destroy = _gy_destroy
+except Exception as e:
+    _gy_log("主Spider挂载失败", str(e)[:160])
