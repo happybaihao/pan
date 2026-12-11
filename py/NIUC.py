@@ -1479,6 +1479,15 @@ PAN115_WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 PAN115_FILE_PREFIX = "pan115f:"
 OFF_PREFIX_115 = "http://115off/"
 
+# ---- 网盘目录浏览（115 / 光鸭）----
+# 与 PAN115_FILE_PREFIX 区分开：离线链路播放会触发"记本集/删上一部"，
+# 而浏览自己网盘里的正式文件绝不能走那套清理逻辑，所以用独立前缀 + remember=False。
+PAN115_DIR_PREFIX = "p115dir:"
+PAN115_BFILE_PREFIX = "p115file:"
+PAN115_BROWSE_LIMIT = 200
+GY_DIR_PREFIX = "gydir:"
+GY_BFILE_PREFIX = "gybfile:"
+
 PAN115_PAGE_SIZE = 115
 PAN115_SEARCH_LIMIT = 50
 PAN115_POLL_TIMEOUT = 30
@@ -1750,6 +1759,74 @@ def _115_set_cookie_text(set_cookie):
 
 _115_DISK_LOCK = threading.Lock()
 
+# ---------- 浏览保护 ----------
+# 浏览模式下播放的是用户自己网盘里的正式文件，绝不能进"离线临时文件"的清理链。
+# 这里把浏览播放过的 pickcode / fid 落到临时目录，note_from_cdn_url 命中就直接跳过，
+# 免得播放器把缓存的直链拿回来点播时被当成"上一部临时文件"删掉。
+_BROWSE_GUARD_LOCK = threading.RLock()
+_BROWSE_GUARD = {}
+
+
+def _browse_guard_path(kind):
+    try:
+        return os.path.join(tempfile.gettempdir(),
+                            ".niuc_browse_%s.json" % kind)
+    except Exception:
+        return ""
+
+
+def _browse_guard_bucket(kind):
+    with _BROWSE_GUARD_LOCK:
+        b = _BROWSE_GUARD.get(kind)
+        if isinstance(b, set):
+            return b
+        s = set()
+        p = _browse_guard_path(kind)
+        if p:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    s = set(_to_text(x) for x in data if x)
+            except Exception:
+                pass
+        _BROWSE_GUARD[kind] = s
+        return s
+
+
+def _browse_guard_add(kind, *keys):
+    ks = [k for k in (_to_text(x) for x in keys) if k]
+    if not ks:
+        return
+    b = _browse_guard_bucket(kind)
+    changed = False
+    with _BROWSE_GUARD_LOCK:
+        for k in ks:
+            if k not in b:
+                b.add(k)
+                changed = True
+        if len(b) > 800:
+            while len(b) > 400:
+                b.pop()
+            changed = True
+    if changed:
+        p = _browse_guard_path(kind)
+        if p:
+            try:
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(list(b), f)
+            except Exception:
+                pass
+
+
+def _browse_guard_has(kind, *keys):
+    b = _browse_guard_bucket(kind)
+    for k in (_to_text(x) for x in keys):
+        if k and k in b:
+            return True
+    return False
+
+
 def _115_cache_path():
     try:
         return os.path.join(tempfile.gettempdir(),
@@ -1806,6 +1883,7 @@ class Pan115Spider:
         self.sess = None
         self.cookie = PAN115_COOKIE
         self.enable_offline_115 = True
+        self.enable_browse_115 = True
         self.enable_offline_monitor = True
         self.enable_offline_prewarm = True
         self.pan115_prewarm_count = 1
@@ -1875,6 +1953,8 @@ class Pan115Spider:
         )
         if "enableOffline115" in extend:
             self.enable_offline_115 = bool(extend["enableOffline115"])
+        if "enableBrowse115" in extend:
+            self.enable_browse_115 = bool(extend["enableBrowse115"])
         if "pan115Monitor" in extend:
             self.enable_offline_monitor = bool(extend["pan115Monitor"])
         if "pan115Prewarm" in extend:
@@ -1949,15 +2029,79 @@ class Pan115Spider:
             self.s = self.session
             self.sess = self.session
 
+    def _115_browse_enabled(self):
+        return bool(self.enable_browse_115 and _to_text(self.cookie))
+
+    def _115_browse_items(self, cid="0"):
+        """列一层 115 目录，返回 (dirs, files)；dirs 在前。
+        只用 webapi/fs/files（和离线链路同一接口），不走 files/search，避开 911 风控。"""
+        dirs, files = [], []
+        seen = set()
+        for it in self._115_list_dir(cid)[:PAN115_BROWSE_LIMIT]:
+            if not isinstance(it, dict):
+                continue
+            name = _to_text(it.get("n") or it.get("name"))
+            fid = _to_text(it.get("fid") or it.get("cid"))
+            if not name or not fid or fid in seen:
+                continue
+            seen.add(fid)
+            fc = _safe_int(it.get("fc"), -1)
+            if fc == 0:
+                dirs.append({"fid": fid, "name": name, "size": 0})
+            elif fc == 1:
+                pc = _to_text(it.get("pc"))
+                if not pc or not self.isVideoFormat(name):
+                    continue
+                files.append({"fid": fid, "name": name,
+                              "size": _safe_int(it.get("s"), 0), "pc": pc})
+        dirs.sort(key=lambda x: x["name"])
+        files.sort(key=lambda x: x["name"])
+        return dirs, files
+
+    def _115_browse_list(self, cid, page=1):
+        page = max(1, _safe_int(page, 1))
+        dirs, files = self._115_browse_items(cid)
+        out = []
+        for d in dirs:
+            out.append({
+                "vod_id": PAN115_DIR_PREFIX + d["fid"],
+                "vod_name": d["name"], "vod_pic": FOLDER_PIC,
+                "vod_remarks": "目录", "vod_tag": "folder", "ratio": 1.33,
+            })
+        for f in files:
+            self._115_pc_name[f["pc"]] = f["name"]
+            out.append({
+                "vod_id": PAN115_BFILE_PREFIX + f["pc"],
+                "vod_name": f["name"], "vod_pic": VIDEO_PIC,
+                "vod_remarks": _format_size(f["size"]), "ratio": 1.33,
+            })
+        total = len(out)
+        start = (page - 1) * PAN115_PAGE_SIZE
+        items = out[start:start + PAN115_PAGE_SIZE]
+        pagecount = max(1, (total + PAN115_PAGE_SIZE - 1) // PAN115_PAGE_SIZE)
+        return {"list": items, "page": page, "pagecount": pagecount,
+                "limit": PAN115_PAGE_SIZE, "total": total}
+
     def homeContent(self, filter=None):
-        return {"class": [], "filters": {}}
+        if not self._115_browse_enabled():
+            return {"class": [], "filters": {}}
+        return {"class": [{"type_id": PAN115_DIR_PREFIX + "0",
+                           "type_name": "我的文件"}], "filters": {}}
 
     def homeVideoContent(self):
         return {"list": []}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        return {"list": [], "page": 1, "pagecount": 1,
-                "limit": PAN115_PAGE_SIZE, "total": 0}
+        t = _to_text(tid)
+        if not t.startswith(PAN115_DIR_PREFIX) or not self._115_browse_enabled():
+            return {"list": [], "page": 1, "pagecount": 1,
+                    "limit": PAN115_PAGE_SIZE, "total": 0}
+        cid = t[len(PAN115_DIR_PREFIX):].strip() or "0"
+        try:
+            return self._115_browse_list(cid, pg)
+        except Exception:
+            return {"list": [], "page": max(1, _safe_int(pg, 1)),
+                    "pagecount": 1, "limit": PAN115_PAGE_SIZE, "total": 0}
 
     def searchContent(self, key, quick=False, pg="1"):
         return {"list": [], "page": 1, "pagecount": 1,
@@ -1966,6 +2110,44 @@ class Pan115Spider:
     def detailContent(self, ids):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids \
             else str(ids or "")
+        if vid.startswith(PAN115_BFILE_PREFIX):
+            pc = vid[len(PAN115_BFILE_PREFIX):].strip()
+            name = self._115_pc_name.get(pc) or "115文件"
+            return {"list": [{
+                "vod_id": vid, "vod_name": name, "vod_pic": VIDEO_PIC,
+                "vod_content": "115盘文件",
+                "vod_play_from": "115盘",
+                "vod_play_url": "%s$%s" % (name or "播放", vid),
+            }]}
+        if vid.startswith(PAN115_DIR_PREFIX):
+            cid = vid[len(PAN115_DIR_PREFIX):].strip() or "0"
+            name = "115盘"
+            eps = []
+            try:
+                dirs, files = self._115_browse_items(cid)
+                for f in files:
+                    eps.append("%s$%s%s" % (f["name"], PAN115_BFILE_PREFIX,
+                                            f["pc"]))
+                    self._115_pc_name[f["pc"]] = f["name"]
+                if not files and len(dirs) == 1:
+                    # 单层包一层的常见结构：自动下钻一层，免得用户多点一次
+                    dirs2, files2 = self._115_browse_items(dirs[0]["fid"])
+                    for f in files2:
+                        eps.append("%s$%s%s" % (f["name"],
+                                                PAN115_BFILE_PREFIX, f["pc"]))
+                        self._115_pc_name[f["pc"]] = f["name"]
+                    if dirs2:
+                        for d in dirs2:
+                            eps.append("%s$%s%s" % (d["name"], PAN115_DIR_PREFIX,
+                                                    d["fid"]))
+            except Exception:
+                pass
+            return {"list": [{
+                "vod_id": vid, "vod_name": name, "vod_pic": FOLDER_PIC,
+                "vod_content": "115盘目录",
+                "vod_play_from": "115盘" if eps else "",
+                "vod_play_url": "#".join(eps),
+            }]}
         if vid.startswith(PAN115_FILE_PREFIX):
             return {"list": [{
                 "vod_id": vid, "vod_name": "115文件", "vod_pic": VIDEO_PIC,
@@ -1988,6 +2170,16 @@ class Pan115Spider:
             return self._submit_offline_115(magnet)
         if vid.startswith("115off:"):
             return self._submit_offline_115(vid[7:].strip())
+        if vid.startswith(PAN115_BFILE_PREFIX):
+            # 浏览自己网盘里的正式文件：只取直链，不写历史、不触发"删上一部"。
+            # （离线链路那套清理逻辑只针对临时转存/离线文件，绝不能作用到用户自己的库）
+            pc = vid[len(PAN115_BFILE_PREFIX):].strip()
+            if not self._115_browse_enabled():
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "115 未配置 Cookie"}
+            _browse_guard_add("115", pc)
+            return self._115_play_pickcode(pc, "", remember=False,
+                                           note_cdn=False)
         if vid.startswith(PAN115_FILE_PREFIX):
             # 地址形如 pan115f:<pickcode>@<info_hash>，hash 由 _p115_eps 内嵌，
             # 播放时不再依赖反查（反查对"刚离线完还没播过"的集数必然失败）。
@@ -2507,7 +2699,8 @@ class Pan115Spider:
             except Exception:
                 pass
 
-    def _115_play_pickcode(self, pickcode, info_hash="", remember=True):
+    def _115_play_pickcode(self, pickcode, info_hash="", remember=True,
+                           note_cdn=True):
         if not pickcode:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "115 播放参数错误"}
@@ -2529,13 +2722,16 @@ class Pan115Spider:
             self._115_disk_put(info_hash, pc=pickcode, url=url, ck=ck)
         # 照光鸭 _note_cdn_link：生成直链时落盘记录 pickcode -> 本部文件夹 fid/hash，
         # 供播放器缓存直链回来、跨进程、目录被风控时反查触发删除链。
-        try:
-            _folder = _to_text(self._115_pc_fid.get(pickcode))
-            if not _folder:
-                _folder, _ = self._115_fid_of_pc(pickcode)
-            self._note_115_cdn_link(url, pickcode, _folder, info_hash)
-        except Exception:
-            pass
+        # 浏览自己网盘时必须跳过：否则播放器回来点播同一条直链会被当成"离线的上一部"
+        # 进入清理链，误删用户自己的正式文件。
+        if note_cdn:
+            try:
+                _folder = _to_text(self._115_pc_fid.get(pickcode))
+                if not _folder:
+                    _folder, _ = self._115_fid_of_pc(pickcode)
+                self._note_115_cdn_link(url, pickcode, _folder, info_hash)
+            except Exception:
+                pass
         if remember:
             self._note_115_played(info_hash, pickcode)
         return self._115_result(url, ck)
@@ -3137,6 +3333,9 @@ class Pan115Spider:
         try:
             pc = self._115_pickcode_of_cdn_url(url)
             if not pc:
+                return False
+            # 自己网盘里浏览播放过的文件：不参与离线清理链，直接跳过
+            if _browse_guard_has("115", pc):
                 return False
             rec = self._115_cdn_get(pc) or {}
             folder = _to_text(rec.get("folder"))
@@ -4282,6 +4481,20 @@ class Spider:
         classes = [{"type_id": str(c["type_id"]), "type_name": c["type_name"]}
             for c in CATE]
         classes.append({"type_id": "root", "type_name": "6盘"})
+        # 网盘目录浏览：配了凭据才出分类，没配就不占地方
+        try:
+            if self.p115 is not None and self.p115._115_browse_enabled():
+                classes.append({"type_id": PAN115_DIR_PREFIX + "0",
+                                "type_name": "115盘"})
+        except Exception:
+            pass
+        try:
+            pgy = getattr(self, "pgy", None)
+            if pgy is not None and pgy.browse_available():
+                classes.append({"type_id": GY_DIR_PREFIX,
+                                "type_name": "光鸭盘"})
+        except Exception:
+            pass
         try:
             threading.Thread(target=warmup_all, daemon=True).start()
         except Exception:
@@ -4292,7 +4505,16 @@ class Spider:
         return {"list": []}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        head = str(tid).split("@")[0]
+        raw = str(tid)
+        if raw.startswith(PAN115_DIR_PREFIX):
+            return self.p115.categoryContent(raw, pg, filter, extend)
+        if raw.startswith(GY_DIR_PREFIX):
+            pgy = getattr(self, "pgy", None)
+            if pgy is None:
+                return {"list": [], "page": 1, "pagecount": 1,
+                        "limit": 100, "total": 0}
+            return pgy.categoryContent(raw, pg, filter, extend)
+        head = raw.split("@")[0]
         if head == "root" or head.startswith(PAN6_BROWSE_PREFIX) \
                 or head.startswith(PAN6_FILE_PREFIX):
             return self.p6.categoryContent(tid, pg, filter, extend)
@@ -4315,6 +4537,21 @@ class Spider:
         if vid.startswith(PAN6_FILE_PREFIX) or vid.startswith(PAN6_BROWSE_PREFIX):
             try:
                 return self.p6.detailContent(ids)
+            except Exception:
+                return {"list": []}
+        if vid.startswith(PAN115_DIR_PREFIX) \
+                or vid.startswith(PAN115_BFILE_PREFIX):
+            try:
+                return self.p115.detailContent(ids)
+            except Exception:
+                return {"list": []}
+        if vid.startswith(GY_DIR_PREFIX) or vid.startswith(GY_FILE_PREFIX) \
+                or vid.startswith(GY_BFILE_PREFIX):
+            pgy = getattr(self, "pgy", None)
+            if pgy is None:
+                return {"list": []}
+            try:
+                return pgy.detailContent(ids)
             except Exception:
                 return {"list": []}
         try:
@@ -4441,7 +4678,17 @@ class Spider:
                 or pid.startswith('pan6off:')):
                 return self.p6.playerContent(flag, ids, vipFlags)
 
+            if pid.startswith(GY_BFILE_PREFIX):
+                pgy = getattr(self, 'pgy', None)
+                if pgy is None:
+                    return {'parse': 0, 'jx': 0, 'url': '',
+                        'header': header, 'msg': '光鸭未初始化'}
+                # 浏览自己网盘的文件：只取直链，不写历史、不触发"删上一部"
+                return pgy.play_file(pid[len(GY_BFILE_PREFIX):].strip(),
+                    readonly=True)
+
             if (pid.startswith(PAN115_FILE_PREFIX)
+                or pid.startswith(PAN115_BFILE_PREFIX)
                 or pid.startswith(OFF_PREFIX_115)
                 or pid.startswith('115off:')):
                 return self.p115.playerContent(flag, ids, vipFlags)
@@ -4828,6 +5075,7 @@ class PanGuangyaSpider(object):
         self.access_token = ""
         self.expire_at = 0
         self.enable_offline_gy = True
+        self.enable_browse_gy = True
         self.gy_timeout = 120
         self.gy_play_wait = 25
         self.gy_poll_interval = 1.5
@@ -4840,6 +5088,7 @@ class PanGuangyaSpider(object):
         self._last_refresh = 0.0
         self._cache_file = {}
         self._cache_url = {}
+        self._cache_name = {}
         self._cache_task = {}
         # CDN 直链 fid( opaque ) -> 本部文件夹 fid/hash：播放器常把脚本返回的直链
         # 缓存下来下次直接点播，绕过 gyf:/gyoff: 分支导致删除链不触发（115 早已踩过
@@ -4878,6 +5127,8 @@ class PanGuangyaSpider(object):
             or gy.get("saveDir"))
         if "enableOfflineGuangya" in extend:
             self.enable_offline_gy = bool(extend["enableOfflineGuangya"])
+        if "enableBrowseGuangya" in extend:
+            self.enable_browse_gy = bool(extend["enableBrowseGuangya"])
         if "gyTimeout" in extend:
             try:
                 self.gy_timeout = max(10, min(600, int(extend["gyTimeout"])))
@@ -4946,6 +5197,122 @@ class PanGuangyaSpider(object):
             "pageSize": 999, "orderBy": 3, "sortType": 1,
             "parentId": parent_id, "page": 0})
         return (d.get("data") or {}).get("list", []) or []
+
+    # ---------- 目录浏览（浏览自己光鸭网盘） ----------
+    def browse_available(self):
+        return bool(self.enable_browse_gy and _to_text(self.refresh_token))
+
+    def _gy_browse_items(self, parent_id=""):
+        """列一层光鸭目录，返回 (dirs, files)；根目录的 parentId 是空串。"""
+        dirs, files = [], []
+        seen = set()
+        try:
+            children = self._children(parent_id)
+        except Exception:
+            return dirs, files
+        for f in children:
+            if not isinstance(f, dict):
+                continue
+            fid = _to_text(f.get("fileId"))
+            name = _to_text(f.get("fileName"))
+            if not fid or not name or fid in seen:
+                continue
+            seen.add(fid)
+            size = int(f.get("fileSize") or f.get("size") or 0)
+            ext = _to_text(f.get("ext"))
+            # 与 _list_dir_files 同一套目录判断：resType=2，或既无扩展名又无体积
+            if str(f.get("resType")) == "2" or (not ext and not size):
+                dirs.append({"fid": fid, "name": name, "size": 0})
+                continue
+            mime = _to_text(f.get("mimeType") or f.get("mineType"))
+            if not self._is_video_file({"name": name, "size": size,
+                                        "mime": mime}):
+                continue
+            files.append({"fid": fid, "name": name, "size": size})
+        dirs.sort(key=lambda x: x["name"])
+        files.sort(key=lambda x: x["name"])
+        return dirs, files
+
+    def _gy_browse_page(self, parent_id="", page=1, size=100):
+        page = max(1, _safe_int(page, 1))
+        dirs, files = self._gy_browse_items(parent_id)
+        out = []
+        for d in dirs:
+            out.append({
+                "vod_id": GY_DIR_PREFIX + d["fid"],
+                "vod_name": d["name"], "vod_pic": FOLDER_PIC,
+                "vod_remarks": "目录", "vod_tag": "folder", "ratio": 1.33,
+            })
+        for f in files:
+            self._cache_name[f["fid"]] = f["name"]
+            out.append({
+                "vod_id": GY_BFILE_PREFIX + f["fid"],
+                "vod_name": f["name"], "vod_pic": VIDEO_PIC,
+                "vod_remarks": _format_size(f["size"]), "ratio": 1.33,
+            })
+        total = len(out)
+        start = (page - 1) * size
+        pagecount = max(1, (total + size - 1) // size)
+        return {"list": out[start:start + size], "page": page,
+                "pagecount": pagecount, "limit": size, "total": total}
+
+    def homeContent(self, filter=None):
+        if not self.browse_available():
+            return {"class": [], "filters": {}}
+        return {"class": [{"type_id": GY_DIR_PREFIX, "type_name": "我的文件"}],
+                "filters": {}}
+
+    def categoryContent(self, tid, pg=1, filter=None, extend=None):
+        t = _to_text(tid)
+        if not t.startswith(GY_DIR_PREFIX) or not self.browse_available():
+            return {"list": [], "page": 1, "pagecount": 1, "limit": 100,
+                    "total": 0}
+        parent = t[len(GY_DIR_PREFIX):].strip()
+        try:
+            return self._gy_browse_page(parent, pg)
+        except Exception:
+            return {"list": [], "page": max(1, _safe_int(pg, 1)),
+                    "pagecount": 1, "limit": 100, "total": 0}
+
+    def detailContent(self, ids):
+        vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids \
+            else str(ids or "")
+        if vid.startswith(GY_BFILE_PREFIX):
+            fid = vid[len(GY_BFILE_PREFIX):].strip()
+            name = self._cache_name.get(fid) or "光鸭文件"
+            return {"list": [{
+                "vod_id": vid, "vod_name": name, "vod_pic": VIDEO_PIC,
+                "vod_content": "光鸭盘文件",
+                "vod_play_from": "光鸭盘",
+                "vod_play_url": "%s$%s" % (name or "播放", vid),
+            }]}
+        if vid.startswith(GY_DIR_PREFIX):
+            parent = vid[len(GY_DIR_PREFIX):].strip()
+            eps = []
+            try:
+                dirs, files = self._gy_browse_items(parent)
+                for f in files:
+                    eps.append("%s$%s%s" % (f["name"], GY_BFILE_PREFIX,
+                                            f["fid"]))
+                    self._cache_name[f["fid"]] = f["name"]
+                if not files and len(dirs) == 1:
+                    dirs2, files2 = self._gy_browse_items(dirs[0]["fid"])
+                    for f in files2:
+                        eps.append("%s$%s%s" % (f["name"], GY_BFILE_PREFIX,
+                                                f["fid"]))
+                        self._cache_name[f["fid"]] = f["name"]
+                    for d in dirs2:
+                        eps.append("%s$%s%s" % (d["name"], GY_DIR_PREFIX,
+                                                d["fid"]))
+            except Exception:
+                pass
+            return {"list": [{
+                "vod_id": vid, "vod_name": "光鸭盘", "vod_pic": FOLDER_PIC,
+                "vod_content": "光鸭盘目录",
+                "vod_play_from": "光鸭盘" if eps else "",
+                "vod_play_url": "#".join(eps),
+            }]}
+        return {"list": []}
 
     def _cloud_dir(self, force=False):
         if self.gy_save_dir:
@@ -5112,16 +5479,18 @@ class PanGuangyaSpider(object):
         return ("video" in mime or nm.endswith(GY_VIDEO_EXT)
                 or size > 5 * 1024 * 1024)
 
-    def _open_url(self, fid):
+    def _open_url(self, fid, readonly=False):
         hit = self._cache_url.get(fid)
         if hit and time.time() < hit[1]:
-            self._note_cdn_link(hit[0], fid)
+            if not readonly:
+                self._note_cdn_link(hit[0], fid)
             return hit[0]
         d = self.post("/userres/v1/get_res_download_url", {"fileId": fid})
         url = (d.get("data") or {}).get("signedURL") or ""
         if url:
             self._cache_url[fid] = (url, time.time() + 1200)
-            self._note_cdn_link(url, fid)
+            if not readonly:
+                self._note_cdn_link(url, fid)
         return url
 
     def _result(self, url, msg=""):
@@ -5293,6 +5662,9 @@ class PanGuangyaSpider(object):
         try:
             opaque = self._gy_fid_of_cdn_url(url)
             if not opaque:
+                return False
+            # 浏览自己网盘的文件：不参与清理链
+            if _browse_guard_has("gy", opaque):
                 return False
             rec = self._gy_cdn_get(opaque)
             if not rec:
@@ -5707,8 +6079,11 @@ class PanGuangyaSpider(object):
     def _ensure_dir(self, hash_hint=""):
         return self._cloud_dir()
 
-    def play_file(self, fid):
-        url = self._open_url(fid)
+    def play_file(self, fid, readonly=False):
+        url = self._open_url(fid, readonly=readonly)
+        if readonly:
+            # 标记为"浏览来源"，直链回来时不再触发删除链
+            _browse_guard_add("gy", fid, self._gy_fid_of_cdn_url(url))
         return self._result(url, "" if url else "光鸭取直链失败，请稍后重试")
 
     def cached_episodes(self, magnet):
