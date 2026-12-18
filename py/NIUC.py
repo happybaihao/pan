@@ -13,6 +13,22 @@ import urllib.error
 import weakref
 
 try:
+    import concurrent.futures as _cf
+except ImportError:
+    _cf = None
+
+try:
+    import http.client as _lsp_http
+    import ssl as _lsp_ssl
+    from urllib.parse import urlsplit as _lsp_urlsplit
+except ImportError:
+    _lsp_http = None
+    _lsp_ssl = None
+    _lsp_urlsplit = urllib.parse.urlsplit
+
+_LSP_TL = threading.local()
+
+try:
     import requests
 except ImportError:
     requests = None
@@ -3856,6 +3872,1210 @@ MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+(?:&[^\s\"'<>）)】]*
 
 TAG_RE = re.compile(r"<[^>]+>")
 
+# ============ PikPak 分享驱动（移植自 PikPak分享-v3，供 NIUC 播放分享链接） ============
+# 原来的 NIUC 只认磁力，帖子正文里的 mypikpak.com/s/xxx 整条被丢掉。
+# 这里把 PikPak 的分享解析搬进来：列目录 -> 取直链 -> 本地分片代理播放。
+PK_CLIENT_ID = "YNxT9w7GMdWvEOKa"
+PK_VERSION = "1.53.2"
+PK_PACKAGE = "com.pikcloud.pikpak"
+PK_ALGOS = [
+    "SOP04dGzk0TNO7t7t9ekDbAmx+eq0OI1ovEx",
+    "nVBjhYiND4hZ2NCGyV5beamIr7k6ifAsAbl",
+    "Ddjpt5B/Cit6EDq2a6cXgxY9lkEIOw4yC1GDF28KrA",
+    "VVCogcmSNIVvgV6U+AochorydiSymi68YVNGiz",
+    "u5ujk5sM62gpJOsB/1Gu/zsfgfZO",
+    "dXYIiBOAHZgzSruaQ2Nhrqc2im",
+    "z5jUTBSIpBN9g4qSJGlidNAutX6",
+    "KJE2oveZ34du/g1tiimm",
+]
+PK_VIDEO_EXT = (".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".wmv",
+                ".flv", ".rmvb", ".webm", ".m4v", ".mpg", ".mpeg",
+                ".3gp", ".iso", ".rm", ".f4v", ".vob", ".mts")
+PK_IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+                ".avif", ".heic", ".heif")
+PK_API_DRIVE = "https://api-drive.mypikpak.net"
+PK_API_USER = "https://user.mypikpak.net"
+PK_FILE_PREFIX = "pkf:"
+PK_LAZY_PREFIX = "pks:"
+PK_LINK_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:mypikpak\.com|mypikpak\.net|pikpak\.com)"
+    r"/s/([A-Za-z0-9_\-]{5,})(?:\?([^\s\"'<>）)】]*))?", re.I)
+PK_PASS_RE = re.compile(
+    r"(?:提取码|提取碼|密\s*码|密码|口令|pass_?code|pwd)"
+    r"\s*[:：=]?\s*([A-Za-z0-9]{3,16})", re.I)
+PK_NAME_BAD_RE = re.compile(r"[$#&\r\n\t]")
+# PikPak 接口：默认按系统/环境网络直连，连不上再自动走 ext 里配的那条代理
+try:
+    PK_OPENER = urllib.request.build_opener()
+except Exception:
+    PK_OPENER = None
+
+
+class _PkStreamProxy:
+    """本地 Range 代理：播放器连 127.0.0.1，代理 16 线程分片向 CDN 拉流，
+    直链过期时回调驱动重新解析。起不来就退回直连。"""
+    _inst = None
+    _tls_ctx = None
+    _tls_lock = threading.Lock()
+
+    @classmethod
+    def instance(cls):
+        if cls._inst is None:
+            cls._inst = cls()
+        return cls._inst
+
+    def __init__(self):
+        self._srv = None
+        self._port = 0
+        self._items = {}
+        self._seq = 0
+        self._lock = threading.Lock()
+        self.thread = 16
+        self.block = 512 << 10
+        self.preload = 4 << 20
+        self.cache_max = 16 << 20
+        self._pool = ThreadPoolExecutor(max_workers=40)
+        self._warm_pool = ThreadPoolExecutor(max_workers=8)
+        self._rescue_pool = ThreadPoolExecutor(max_workers=2)
+
+    def _ensure_server(self):
+        if self._srv is not None:
+            return True
+        try:
+            import http.server as _hs
+            import socketserver as _ss
+            outer = self
+
+            class _Handler(_hs.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                timeout = 30
+
+                def log_message(self, *a):
+                    pass
+
+                def do_HEAD(self):
+                    self.do_GET()
+
+                def do_GET(self):
+                    outer._handle(self)
+
+            class _Server(_ss.ThreadingMixIn, _hs.HTTPServer):
+                daemon_threads = True
+                allow_reuse_address = True
+
+                def handle_error(self, request, client_address):
+                    pass
+
+            self._srv = _Server(("127.0.0.1", 0), _Handler)
+            self._port = self._srv.server_address[1]
+            threading.Thread(target=self._srv.serve_forever,
+                             kwargs={"poll_interval": 0.3},
+                             daemon=True).start()
+            return True
+        except Exception:
+            self._srv = None
+            return False
+
+    def base_url(self):
+        return "http://127.0.0.1:%d" % self._port
+
+    def probe(self, sid):
+        """真拉一小段验证代理这条路通不通；不通就让调用方退回直链。"""
+        if not sid:
+            return False
+        try:
+            req = urllib.request.Request(self.base_url() + "/probe/" + sid)
+            with (PK_OPENER or urllib.request).open(req, timeout=8) as r:
+                return r.status == 200 and bool(r.read(1))
+        except Exception:
+            return False
+
+    def register(self, url, headers=None, size=0, refresh=None):
+        if not url or not self._ensure_server():
+            return ""
+        it = {"url": url, "headers": dict(headers or {}),
+              "size": int(size or 0), "refresh": refresh,
+              "cache": {}, "corder": [], "csize": 0, "busy": {},
+              "_clock": threading.Lock()}
+        with self._lock:
+            self._seq += 1
+            sid = "%08x" % ((self._seq * 2654435761) & 0xFFFFFFFF)
+            self._items[sid] = it
+            if len(self._items) > 96:
+                for k in list(self._items.keys())[:48]:
+                    self._items.pop(k, None)
+        self._start_warm(it)
+        return sid
+
+    @staticmethod
+    def _tls():
+        if _PkStreamProxy._tls_ctx is None:
+            with _PkStreamProxy._tls_lock:
+                if _PkStreamProxy._tls_ctx is None:
+                    _PkStreamProxy._tls_ctx = _lsp_ssl.create_default_context()
+        return _PkStreamProxy._tls_ctx
+
+    @staticmethod
+    def _split(url):
+        u = _lsp_urlsplit(url)
+        scheme = (u.scheme or "https").lower()
+        host = u.hostname or ""
+        port = u.port or (443 if scheme == "https" else 80)
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        return scheme, host, port, path
+
+    def _conn(self, url):
+        scheme, host, port, _p = self._split(url)
+        key = (scheme, host, port)
+        c = getattr(_LSP_TL, "c", None)
+        if c is not None and getattr(_LSP_TL, "k", None) == key:
+            return c
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+        if scheme == "https":
+            c = _lsp_http.HTTPSConnection(host, port, timeout=30,
+                                          context=self._tls())
+        else:
+            c = _lsp_http.HTTPConnection(host, port, timeout=30)
+        _LSP_TL.c = c
+        _LSP_TL.k = key
+        return c
+
+    @staticmethod
+    def _drop():
+        c = getattr(_LSP_TL, "c", None)
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+        _LSP_TL.c = None
+        _LSP_TL.k = None
+
+    def _maybe_refresh(self, it):
+        if not it.get("refresh"):
+            return False
+        lock = it.setdefault("_rlock", threading.Lock())
+        with lock:
+            if time.time() - it.get("_refreshed_at", 0) < 15:
+                return bool(it.get("url"))
+            it["_refreshed_at"] = time.time()
+            try:
+                url, headers = it["refresh"]() or ("", {})
+                if url:
+                    it["url"] = url
+                    it["headers"] = dict(headers or {})
+                    return True
+            except Exception:
+                pass
+            return False
+
+    def _fetch_block(self, it, start, end):
+        sh = int(it.get("shift") or 0)
+        want = end - start + 1
+        if want <= 0:
+            return b""
+        for attempt in range(3):
+            url = it.get("url") or ""
+            if not url:
+                return b""
+            h = dict(it.get("headers") or {})
+            h["Range"] = "bytes=%d-%d" % (start + sh, end + sh)
+            h["Accept-Encoding"] = "identity"
+            h.setdefault("User-Agent", "Mozilla/5.0")
+            try:
+                _scheme, _host, _port, path = self._split(url)
+                c = self._conn(url)
+                c.request("GET", path, headers=h)
+                r = c.getresponse()
+                if r.status not in (200, 206):
+                    try:
+                        r.read(8192)
+                    except Exception:
+                        pass
+                    self._drop()
+                    if self._maybe_refresh(it):
+                        continue
+                    return b""
+                cr = re.match(r'bytes\s+(\d+)-(\d+)/(\d+)',
+                              r.getheader('Content-Range') or '', re.I)
+                if r.status == 206 and (not cr or int(cr.group(1)) != start + sh):
+                    self._drop()
+                    return b""
+                if cr:
+                    it['size'] = int(cr.group(3))
+                if r.status == 200 and start + sh:
+                    self._drop()
+                    return b""
+                buf, got = [], 0
+                while got < want:
+                    d = r.read(min(131072, want - got))
+                    if not d:
+                        break
+                    buf.append(d)
+                    got += len(d)
+                if r.status == 200:
+                    self._drop()
+                if got >= want:
+                    return b"".join(buf)[:want]
+                self._drop()
+            except Exception:
+                self._drop()
+                if attempt < 2 and self._maybe_refresh(it):
+                    continue
+        return b""
+
+    def _total_size(self, it):
+        if it.get("size"):
+            return it["size"]
+        lock = it.setdefault("_slock", threading.Lock())
+        with lock:
+            if it.get("size"):
+                return it["size"]
+            sh = int(it.get("shift") or 0)
+            url = it.get("url") or ""
+            try:
+                h = dict(it.get("headers") or {})
+                h["Range"] = "bytes=%d-%d" % (sh, sh)
+                h["Accept-Encoding"] = "identity"
+                h.setdefault("User-Agent", "Mozilla/5.0")
+                _scheme, _host, _port, path = self._split(url)
+                c = self._conn(url)
+                c.request("GET", path, headers=h)
+                r = c.getresponse()
+                m = re.search(r"/(\d+)\s*$", r.getheader("Content-Range") or "")
+                if m:
+                    it["size"] = int(m.group(1))
+                ct = r.getheader("Content-Type")
+                if ct:
+                    it["ctype"] = ct
+                try:
+                    r.read(4096)
+                except Exception:
+                    pass
+                self._drop()
+            except Exception:
+                self._drop()
+        return it.get("size") or 0
+
+    @staticmethod
+    def _parse_range(hdr, total):
+        start, end = 0, (total - 1 if total else 0)
+        if hdr:
+            m = re.search(r"bytes=(\d*)-(\d*)", hdr)
+            if m:
+                s, e = m.group(1), m.group(2)
+                if s == "" and e:
+                    n = int(e)
+                    start = max(0, total - n)
+                    end = total - 1
+                else:
+                    start = int(s or 0)
+                    end = int(e) if e else (total - 1 if total else start)
+        if total and end >= total:
+            end = total - 1
+        if end < start:
+            end = start
+        return start, end
+
+    def _sniff(self, it):
+        lock = it.setdefault("_slock", threading.Lock())
+        with lock:
+            if "_sniffed" in it:
+                return
+            it["_sniffed"] = True
+            head = b""
+            try:
+                head = self._fetch_range(it, 0, self._chunk(0) - 1) or b""
+            except Exception:
+                pass
+            it["shift"], it["ctype"] = self._sniff_head(
+                head, it.get("url") or "")
+            if not it["shift"] and len(head) == self._chunk(0):
+                self._cache_put(it, 0, head)
+
+    @staticmethod
+    def _sniff_head(head, url):
+        shift, ctype = 0, ""
+        if head:
+            i = head.find(b"\x1a\x45\xdf\xa3", 0, 48)
+            j = head.find(b"ftyp", 0, 48)
+            if j >= 4 and not (8 <= int.from_bytes(head[j - 4:j], "big") <= 64):
+                j = -1
+            if i >= 0 and (j < 4 or i <= j - 4):
+                shift, ctype = i, "video/x-matroska"
+            elif j >= 4:
+                shift = j - 4
+                ctype = ("video/quicktime" if head[j + 4:j + 6] == b"qt"
+                         else "video/mp4")
+            elif head[:3] == b"FLV":
+                ctype = "video/x-flv"
+            elif (len(head) >= 377 and head[0] == 0x47
+                  and head[188] == 0x47 and head[376] == 0x47):
+                ctype = "video/mp2t"
+            elif head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3",
+                                                    b"\xff\xf2"):
+                ctype = "audio/mpeg"
+        if not ctype:
+            ctype = _PkStreamProxy._ext_mime(url)
+        return shift, ctype
+
+    @staticmethod
+    def _ext_mime(url):
+        ext = os.path.splitext((url or "").split("?")[0].lower())[1]
+        return {".mp4": "video/mp4", ".mkv": "video/x-matroska",
+                ".flv": "video/x-flv", ".ts": "video/mp2t",
+                ".m3u8": "application/vnd.apple.mpegurl",
+                ".avi": "video/x-msvideo", ".mov": "video/quicktime"}.get(
+                    ext, "video/mp4")
+
+    def _fetch_range(self, it, start, end):
+        return self._fetch_block(it, start, end)
+
+    def _chunk(self, off):
+        if off < (16 << 20):
+            return 256 << 10
+        if off < (64 << 20):
+            return 512 << 10
+        return max(65536, int(self.block or (256 << 10)))
+
+    def _cache_get(self, it, p, expected_len):
+        clock = it.get("_clock")
+        if clock is None:
+            hit = it.get("cache", {}).get(p)
+            return hit if (hit is not None and len(hit) == expected_len) else None
+        with clock:
+            hit = it.get("cache", {}).get(p)
+            return hit if (hit is not None and len(hit) == expected_len) else None
+
+    def _cache_put(self, it, p, d):
+        clock = it.setdefault("_clock", threading.Lock())
+        with clock:
+            cache = it.get("cache")
+            if cache is None or p in cache:
+                return
+            cache[p] = d
+            it["csize"] = it.get("csize", 0) + len(d)
+            order = it.setdefault("corder", [])
+            order.append(p)
+            cap = max(4 << 20, int(self.cache_max or (16 << 20)))
+            while it["csize"] > cap and order:
+                k = order.pop(0)
+                old = cache.pop(k, None)
+                if old is not None:
+                    it["csize"] -= len(old)
+
+    def _queue_block(self, it, p, b, pool=None):
+        want_len = b - p + 1
+        clock = it.setdefault("_clock", threading.Lock())
+        with clock:
+            hit = it.get("cache", {}).get(p)
+            if hit is not None and len(hit) == want_len:
+                return None
+            busy = it.setdefault("busy", {})
+            cur = busy.get(p)
+            if cur is not None and cur[0] == b and not cur[1].cancelled():
+                return cur[1]
+            f = (pool or self._pool).submit(self._fetch_block, it, p, b)
+            busy[p] = (b, f)
+
+        def _done(ff, p=p, b=b):
+            d = b""
+            if not ff.cancelled():
+                try:
+                    d = ff.result()
+                except Exception:
+                    d = b""
+            if d and len(d) == b - p + 1:
+                self._cache_put(it, p, d)
+            with clock:
+                cur2 = it.get("busy", {}).get(p)
+                if cur2 is not None and cur2[1] is ff:
+                    it["busy"].pop(p, None)
+
+        f.add_done_callback(_done)
+        return f
+
+    def _start_warm(self, it):
+        if it.get("warm") or self.preload <= 0:
+            return
+        it["warm"] = True
+
+        def run():
+            try:
+                self._sniff(it)
+                total = self._total_size(it) - int(it.get("shift") or 0)
+                if total <= 0:
+                    return
+                top = min(total, self.preload)
+                jobs, p = [], 0
+                while p < top:
+                    b = min(top - 1, p + self._chunk(p) - 1)
+                    jobs.append((p, b))
+                    p = b + 1
+                for a, b in jobs:
+                    self._queue_block(it, a, b, pool=self._warm_pool)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            pass
+
+    def _pump(self, it, handler, start, end):
+        total = end - start + 1
+        if total <= 0:
+            return True
+        wfile = handler.wfile
+        bounds, pos = [], start
+        while pos <= end:
+            b = min(end, pos + self._chunk(pos - start) - 1)
+            bounds.append((pos, b))
+            pos = b + 1
+        n = len(bounds)
+        W = max(1, int(self.thread or 16))
+        look = min(n, W + max(4, W // 2))
+        pending = {}
+        idx = 0
+
+        def push(i):
+            p, b = bounds[i]
+            hit = self._cache_get(it, p, b - p + 1)
+            if hit is not None:
+                pending[p] = hit
+                return
+            pending[p] = self._queue_block(it, p, b)
+
+        while idx < look:
+            push(idx)
+            idx += 1
+
+        ok = True
+        try:
+            for k in range(n):
+                p, b = bounds[k]
+                v = pending.pop(p, None)
+                if v is None:
+                    hit = self._cache_get(it, p, b - p + 1)
+                    if hit is not None:
+                        v = hit
+                    else:
+                        v = (self._queue_block(it, p, b)
+                             or self._pool.submit(self._fetch_block, it, p, b))
+                if isinstance(v, bytes):
+                    d = v
+                else:
+                    try:
+                        try:
+                            d = v.result(timeout=1.5)
+                        except _cf.TimeoutError:
+                            rescue = self._rescue_pool.submit(
+                                self._fetch_block, it, p, b)
+                            done, _ = _cf.wait((v, rescue), timeout=30,
+                                               return_when=_cf.FIRST_COMPLETED)
+                            d = next(iter(done)).result() if done else b""
+                            if not d:
+                                other = rescue if v in done else v
+                                d = other.result(timeout=30)
+                            if d and len(d) == b - p + 1:
+                                self._cache_put(it, p, d)
+                            if not rescue.done():
+                                rescue.cancel()
+                    except Exception:
+                        d = b""
+                if not d:
+                    ok = False
+                    break
+                try:
+                    wfile.write(d)
+                    wfile.flush()
+                except Exception:
+                    ok = False
+                    break
+                while idx < n and len(pending) < look:
+                    push(idx)
+                    idx += 1
+        finally:
+            if not ok and pending:
+                for v in pending.values():
+                    if not isinstance(v, bytes) and hasattr(v, "cancel"):
+                        try:
+                            v.cancel()
+                        except Exception:
+                            pass
+        return ok
+
+    @staticmethod
+    def _empty(handler, code):
+        try:
+            handler.send_response(code)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+        except Exception:
+            pass
+
+    def _handle(self, handler):
+        try:
+            path = handler.path.split("?")[0].strip("/")
+            parts = path.split("/")
+            if len(parts) != 2 or parts[0] not in ("s", "probe"):
+                self._empty(handler, 404)
+                return
+            mode, sid = parts
+            with self._lock:
+                it = self._items.get(sid)
+            if not it:
+                self._empty(handler, 404)
+                return
+            if mode == "probe":
+                body = self._fetch_range(it, 0, 255)
+                handler.send_response(200 if body else 502)
+                handler.send_header("Content-Type",
+                                    "application/octet-stream")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                if body:
+                    handler.wfile.write(body)
+                return
+            self._sniff(it)
+            total = self._total_size(it) - int(it.get("shift") or 0)
+            if total <= 0:
+                self._empty(handler, 502)
+                return
+            raw = handler.headers.get("Range") or ""
+            first = re.search(r"bytes=(\d+)", raw)
+            if first and total and int(first.group(1)) >= total:
+                handler.send_response(416)
+                handler.send_header("Content-Range", "bytes */%d" % total)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+            start, end = self._parse_range(raw, total)
+            length = end - start + 1
+            has_range = bool(handler.headers.get("Range"))
+            handler.send_response(206 if has_range else 200)
+            handler.send_header("Content-Type",
+                                it.get("ctype")
+                                or self._ext_mime(it.get("url") or ""))
+            handler.send_header("Accept-Ranges", "bytes")
+            handler.send_header("Content-Length", str(length))
+            if has_range:
+                handler.send_header("Content-Range",
+                                    "bytes %d-%d/%d" % (start, end, total))
+            handler.end_headers()
+            if handler.command == "HEAD":
+                return
+            if not self._pump(it, handler, start, end):
+                handler.close_connection = True
+        except Exception:
+            try:
+                handler.send_response(500)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+            except Exception:
+                pass
+
+
+class PanPikpakSpider:
+    """PikPak 分享：解析链接 -> 列目录 -> 直链 -> 播放。"""
+
+    def __init__(self):
+        self.enable = True
+        self.max_share = 3
+        self.max_files = 300
+        self.max_dirs = 10
+        self.depth = 2
+        self.budget = 7.0
+        self.req_timeout = 12
+        self.use_proxy = True
+        self._opener = PK_OPENER
+        self.device = hashlib.md5(b"niuc-pikpak-share").hexdigest()
+        self.token = ""
+        self._ua = self._build_ua()
+        self._pass_tokens = {}
+        self._dir_cache = {}
+        self._root_cache = {}
+        self._url_cache = {}
+        self._lock = threading.RLock()
+
+    # ---------- 配置 ----------
+    def init(self, extend=""):
+        try:
+            ext = _normalize_extend(extend)
+        except Exception:
+            ext = {}
+
+        def _flag(keys, default):
+            for k in keys:
+                if k in ext and ext.get(k) is not None:
+                    v = ext.get(k)
+                    if isinstance(v, str):
+                        return v.strip().lower() not in (
+                            "", "0", "false", "off", "no", "close")
+                    return bool(v)
+            return default
+
+        def _num(keys, default, lo, hi):
+            for k in keys:
+                if k in ext and str(ext.get(k)).strip() != "":
+                    try:
+                        return max(lo, min(hi, int(float(ext.get(k)))))
+                    except (TypeError, ValueError):
+                        pass
+            return default
+
+        self.enable = _flag(("pikpak_enable", "pikpakEnable", "pikpak"), True)
+        self.max_share = _num(("pikpak_max_share", "pikpakMaxShare"), 3, 1, 10)
+        self.max_files = _num(("pikpak_max_files", "pikpakMaxFiles"),
+                              300, 20, 1000)
+        self.max_dirs = _num(("pikpak_max_dirs", "pikpakMaxDirs"), 10, 0, 60)
+        self.depth = _num(("pikpak_depth", "pikpakDepth"), 2, 1, 6)
+        try:
+            b = float(ext.get("pikpak_budget") or ext.get("pikpakBudget")
+                      or self.budget)
+            self.budget = max(2.0, min(20.0, b))
+        except (TypeError, ValueError):
+            pass
+        self.req_timeout = _num(("pikpak_timeout", "pikpakTimeout"),
+                                12, 5, 40)
+        self.use_proxy = _flag(("pikpak_proxy", "pikpakProxy"), True)
+        if not self._ua:
+            self._ua = self._build_ua()
+        return None
+
+    # ---------- 分享链接解析 ----------
+    @staticmethod
+    def parse_links(text):
+        raw = str(text or "")
+        if not raw or "pikpak" not in raw.lower():
+            return []
+        spans = []
+        for m in PK_LINK_RE.finditer(raw):
+            share_id = m.group(1) or ""
+            if not share_id:
+                continue
+            qs = m.group(2) or ""
+            pc = ""
+            mp = re.search(r"pass_?code=([A-Za-z0-9]{3,16})", qs, re.I)
+            if mp:
+                pc = mp.group(1)
+            spans.append((m.start(), m.end(), share_id, pc))
+        # 同一条分享在正文里通常出现两次（href 和链接文字），
+        # 按 share_id 归并：起点取第一次出现，结尾取最后一次出现，
+        # 提取码只在「本条结束」到「下一条开始」之间找，不会串到别人身上。
+        order, ends, pcs, starts = [], {}, {}, {}
+        for s, e, share_id, pc in spans:
+            if share_id not in ends:
+                order.append(share_id)
+                starts[share_id] = s
+                pcs[share_id] = pc
+            ends[share_id] = max(ends.get(share_id, 0), e)
+            if pc and not pcs.get(share_id):
+                pcs[share_id] = pc
+        out = []
+        for i, share_id in enumerate(order):
+            pc = pcs.get(share_id) or ""
+            if not pc:
+                nxt = (starts[order[i + 1]] if i + 1 < len(order)
+                       else len(raw))
+                seg = raw[ends[share_id]:min(nxt, ends[share_id] + 260)]
+                seg = re.sub(r"<[^>]+>", " ", seg)
+                m2 = PK_PASS_RE.search(seg)
+                if m2:
+                    pc = m2.group(1)
+                if not pc:
+                    # 少数写法把提取码写在链接前面，前面那段很短时才认
+                    prev = raw[max(0, starts[share_id] - 60):
+                               starts[share_id]]
+                    if "http" not in prev.lower():
+                        prev = re.sub(r"<[^>]+>", " ", prev)
+                        m3 = PK_PASS_RE.search(prev)
+                        if m3:
+                            pc = m3.group(1)
+            out.append({"share_id": share_id, "pass_code": pc})
+        return out
+
+    # ---------- 请求层 ----------
+    def _build_ua(self):
+        sha = hashlib.sha1(
+            (self.device + PK_PACKAGE + "1appkey").encode()).hexdigest()
+        sign = "div101." + self.device + hashlib.md5(sha.encode()).hexdigest()
+        return ("ANDROID-%s/%s protocolVersion/200 accesstype/ "
+                "clientid/%s clientversion/%s action_type/ "
+                "networktype/WIFI sessionid/ deviceid/%s "
+                "providername/NONE devicesign/%s refresh_token/ "
+                "sdkversion/2.0.6.206003 datetime/%d usrno/ "
+                "appname/android-%s session_origin/ grant_type/ appid/ "
+                "clientip/ devicename/Xiaomi_M2004j7ac osversion/13 "
+                "platformversion/10 accessmode/ devicemodel/M2004J7AC"
+                % (PK_PACKAGE, PK_VERSION, PK_CLIENT_ID, PK_VERSION,
+                   self.device, sign, int(time.time() * 1000), PK_PACKAGE))
+
+    def _open(self, req):
+        """先按当前网络直连；连不上再用 ext 里配的代理兜一把，
+        认到哪条能通就记住哪条。"""
+        openers = []
+        if self._opener is not None:
+            openers.append(self._opener)
+        alt = _urllib_opener()
+        if alt is not None and alt is not self._opener:
+            openers.append(alt)
+        if not openers:
+            openers = [PK_OPENER or urllib.request]
+        last = None
+        for op in openers:
+            try:
+                with op.open(req, timeout=self.req_timeout) as r:
+                    data = r.read()
+                if op is not openers[0]:
+                    self._opener = op
+                return data
+            except Exception as e:
+                last = e
+        raise last
+
+    def _req(self, url, method="GET", body=None, retry=True):
+        headers = {"User-Agent": self._ua, "X-Client-ID": PK_CLIENT_ID,
+                   "X-Device-ID": self.device,
+                   "X-Captcha-Token": self.token,
+                   "Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method)
+        j = json.loads(self._open(req).decode("utf-8", "ignore"))
+        if isinstance(j, dict) and j.get("error_code") == 9 and retry:
+            path = urllib.parse.urlparse(url).path
+            self._refresh_captcha(method + ":" + path)
+            return self._req(url, method, body, retry=False)
+        return j
+
+    def _refresh_captcha(self, action):
+        ts = str(int(time.time() * 1000))
+        s = PK_CLIENT_ID + PK_VERSION + PK_PACKAGE + self.device + ts
+        for a in PK_ALGOS:
+            s = hashlib.md5((s + a).encode()).hexdigest()
+        body = json.dumps({
+            "action": action, "captcha_token": self.token,
+            "client_id": PK_CLIENT_ID, "device_id": self.device,
+            "meta": {"client_version": PK_VERSION,
+                     "package_name": PK_PACKAGE, "user_id": "",
+                     "timestamp": ts, "captcha_sign": "1." + s}}).encode()
+        try:
+            j = self._req(PK_API_USER + "/v1/shield/captcha/init",
+                          "POST", body, retry=False)
+        except Exception:
+            j = {}
+        self.token = (j or {}).get("captcha_token") or ""
+
+    @staticmethod
+    def _status_error(status):
+        known = {
+            "PASS_CODE_EMPTY": "需要提取码",
+            "PASS_CODE_ERROR": "提取码不对",
+            "NOT_FOUND": "分享不存在或已删除",
+            "EXPIRED": "分享已过期",
+            "SHARE_EXPIRED": "分享已过期",
+            "DELETED": "分享已被删除",
+            "SHARE_DELETED": "分享已被删除",
+            "FORBIDDEN": "分享被限制访问",
+            "BANNED": "分享被限制访问",
+        }
+        return known.get(status, "分享状态 %s" % status)
+
+    def _share_root(self, share_id, pass_code=""):
+        if not share_id:
+            return []
+        rkey = (share_id, pass_code or "")
+        now = time.time()
+        with self._lock:
+            hit = self._root_cache.get(rkey)
+            if hit and now - hit[0] < 120:
+                return hit[1]
+        if not self.token:
+            self._refresh_captcha("GET:/drive/v1/share")
+        files, page_token = [], ""
+        for _ in range(10):
+            params = {"share_id": share_id,
+                      "pass_code": pass_code or "",
+                      "thumbnail_size": "SIZE_LARGE", "limit": "100"}
+            if page_token:
+                params["page_token"] = page_token
+            j = self._req(PK_API_DRIVE + "/drive/v1/share?"
+                          + urllib.parse.urlencode(params))
+            status = str((j or {}).get("share_status") or "")
+            if status not in ("OK", ""):
+                raise ValueError(self._status_error(status))
+            token = (j or {}).get("pass_code_token") or ""
+            if token:
+                self._pass_tokens[share_id] = token
+            files.extend((j or {}).get("files") or [])
+            page_token = (j or {}).get("next_page_token") or ""
+            if not page_token:
+                break
+        with self._lock:
+            self._root_cache[rkey] = (now, files)
+            if len(self._root_cache) > 120:
+                for k in list(self._root_cache.keys())[:60]:
+                    self._root_cache.pop(k, None)
+        return files
+
+    def _list_dir(self, share_id, pass_code, parent_id):
+        if not parent_id:
+            return self._share_root(share_id, pass_code)
+        key = (share_id, parent_id, pass_code or "")
+        now = time.time()
+        with self._lock:
+            hit = self._dir_cache.get(key)
+            if hit and now - hit[0] < 120:
+                return hit[1]
+        if not self.token:
+            self._refresh_captcha("GET:/drive/v1/share/detail")
+        if not self._pass_tokens.get(share_id):
+            try:
+                self._share_root(share_id, pass_code)
+            except Exception:
+                pass
+        files, page_token, refreshed = [], "", False
+        for _ in range(20):
+            qs = urllib.parse.urlencode({
+                "parent_id": parent_id, "share_id": share_id,
+                "thumbnail_size": "SIZE_LARGE", "with_audit": "true",
+                "limit": "100",
+                "filters": '{"phase":{"eq":"PHASE_TYPE_COMPLETE"},'
+                           '"trashed":{"eq":false}}',
+                "page_token": page_token,
+                "pass_code_token": self._pass_tokens.get(share_id, "")})
+            j = self._req(PK_API_DRIVE + "/drive/v1/share/detail?" + qs)
+            status = (j or {}).get("share_status")
+            if status not in ("OK", None, ""):
+                if refreshed:
+                    raise ValueError(self._status_error(str(status)))
+                refreshed = True
+                try:
+                    self._share_root(share_id, pass_code)
+                except Exception:
+                    pass
+                continue
+            files.extend((j or {}).get("files") or [])
+            page_token = (j or {}).get("next_page_token") or ""
+            if not page_token:
+                break
+        with self._lock:
+            self._dir_cache[key] = (now, files)
+            if len(self._dir_cache) > 200:
+                for k in list(self._dir_cache.keys())[:100]:
+                    self._dir_cache.pop(k, None)
+        return files
+
+    def _resolve_file_url(self, share_id, pass_code, file_id, fresh=False):
+        if not share_id or not file_id:
+            return ""
+        key = (share_id, file_id)
+        now = time.time()
+        if not fresh:
+            with self._lock:
+                hit = self._url_cache.get(key)
+                if hit:
+                    if hit[1] > now:
+                        return hit[0]
+                    if hit[1] > now - 20 and not hit[0]:
+                        return ""
+        url = ""
+        try:
+            if not self.token:
+                self._refresh_captcha("GET:/drive/v1/share/file_info")
+            pass_token = self._pass_tokens.get(share_id, "")
+            if not pass_token:
+                try:
+                    self._share_root(share_id, pass_code)
+                    pass_token = self._pass_tokens.get(share_id, "")
+                except Exception:
+                    pass
+            qs = urllib.parse.urlencode({
+                "share_id": share_id, "file_id": file_id,
+                "pass_code_token": pass_token})
+            j = self._req(PK_API_DRIVE + "/drive/v1/share/file_info?" + qs)
+            info = ((j or {}).get("file_info") or {})
+            url = info.get("web_content_link") or ""
+            if not url and info.get("medias"):
+                url = (info["medias"][0].get("link") or {}).get("url") or ""
+        except Exception:
+            url = ""
+        with self._lock:
+            self._url_cache[key] = (url, now + (1500 if url else 15))
+            if len(self._url_cache) > 300:
+                for k in list(self._url_cache.keys())[:150]:
+                    self._url_cache.pop(k, None)
+        return url
+
+    # ---------- 目录遍历 ----------
+    def _is_video(self, name):
+        return str(name or "").lower().endswith(PK_VIDEO_EXT)
+
+    def _walk(self, share_id, pass_code, parent_id, deadline):
+        """深度优先收集视频，返回 (视频列表, 未展开的目录列表, 错误)。
+        超时/超量时把剩下的目录留着，让播放时再按需展开。"""
+        videos, folders = [], []
+        dirs_left = [max(0, self.max_dirs)]
+
+        def walk(items, depth):
+            for f in items:
+                if len(videos) >= self.max_files:
+                    if f.get("kind") == "drive#folder":
+                        folders.append(f)
+                    continue
+                if time.time() > deadline:
+                    if f.get("kind") == "drive#folder":
+                        folders.append(f)
+                    continue
+                if f.get("kind") == "drive#folder":
+                    if depth + 1 <= self.depth and dirs_left[0] > 0:
+                        dirs_left[0] -= 1
+                        try:
+                            kids = self._list_dir(share_id, pass_code,
+                                                  f.get("id"))
+                        except Exception:
+                            kids = []
+                        has_video = any(
+                            k.get("kind") != "drive#folder"
+                            and self._is_video(k.get("name"))
+                            for k in kids)
+                        if has_video:
+                            walk(kids, depth + 1)
+                        else:
+                            # 里面全是子目录（比如按季/按集分的层级）：
+                            # 不再一层层往下钻，直接把子目录列成「按需展开」
+                            for k in kids:
+                                if k.get("kind") == "drive#folder":
+                                    folders.append(k)
+                                elif self._is_video(k.get("name")):
+                                    videos.append(k)
+                    else:
+                        folders.append(f)
+                elif self._is_video(f.get("name")):
+                    videos.append(f)
+
+        try:
+            root = self._share_root(share_id, pass_code)
+        except Exception as e:
+            return [], [], str(e)
+        walk(root, 0)
+        if not videos and not folders:
+            folders = [f for f in root if f.get("kind") == "drive#folder"]
+        return videos, folders, ""
+
+    @staticmethod
+    def _nat_key(name):
+        return [int(t) if t.isdigit() else t.lower()
+                for t in re.split(r"(\d+)", str(name or ""))]
+
+    @staticmethod
+    def _short_err(err):
+        s = str(err or "").strip()
+        if not s:
+            return ""
+        low = s.lower()
+        if "resolution" in low or "urlopen" in low or "getaddrinfo" in low:
+            return "网络不通用"
+        if "timed out" in low or "timeout" in low:
+            return "连接超时"
+        if "需要提取码" in s or "提取码不对" in s:
+            return s
+        if "过期" in s or "删除" in s or "限制" in s:
+            return s
+        return "暂时解析不了"
+
+    @staticmethod
+    def _clean_label(name):
+        s = PK_NAME_BAD_RE.sub(" ", str(name or ""))
+        s = urllib.parse.unquote(s)
+        s = " ".join(s.split())
+        return s[:64] or "视频"
+
+    def _file_vid(self, share_id, pass_code, file_id, name, size=0):
+        pc = str(pass_code or "").replace("|", "")
+        return "%s%s|%s|%s|%d|%s" % (
+            PK_FILE_PREFIX, share_id, pc, file_id, int(size or 0),
+            base64.b64encode(str(name or "").encode("utf-8")).decode("ascii"))
+
+    def _lazy_vid(self, share_id, pass_code, parent_id):
+        pc = str(pass_code or "").replace("|", "")
+        return "%s%s|%s|%s" % (PK_LAZY_PREFIX, share_id, pc, parent_id or "")
+
+    @staticmethod
+    def _vid_name(pid):
+        parts = str(pid or "").split("|")
+        if len(parts) >= 5:
+            try:
+                return base64.b64decode(parts[4]).decode("utf-8", "ignore")
+            except Exception:
+                return ""
+        return ""
+
+    def episodes(self, links):
+        """把分享链接变成播放线路（集数）。"""
+        if not self.enable or not links:
+            return []
+        picked = links[:max(1, self.max_share)]
+        results = {}
+        deadline = time.time() + max(2.5, self.budget)
+
+        def _one(idx, item):
+            results[idx] = self._walk(item["share_id"],
+                                      item.get("pass_code") or "",
+                                      "", deadline)
+
+        if ThreadPoolExecutor is not None and len(picked) > 1:
+            try:
+                with ThreadPoolExecutor(max_workers=min(3, len(picked))) as ex:
+                    list(ex.map(lambda p: _one(*p), list(enumerate(picked))))
+            except Exception:
+                for i, it in enumerate(picked):
+                    if i not in results:
+                        _one(i, it)
+        else:
+            for i, it in enumerate(picked):
+                _one(i, it)
+
+        multi = len(picked) > 1
+        eps, used = [], set()
+        for idx, item in enumerate(picked):
+            share_id = item["share_id"]
+            pass_code = item.get("pass_code") or ""
+            videos, folders, err = results.get(idx, ([], [], ""))
+            tag = ("[%d] " % (idx + 1)) if multi else ""
+            if videos:
+                try:
+                    videos.sort(key=lambda f: self._nat_key(f.get("name")))
+                except Exception:
+                    pass
+                for f in videos:
+                    name = str(f.get("name") or "")
+                    label = self._clean_label(name)
+                    if label.lower().endswith(PK_VIDEO_EXT):
+                        label = label[:label.rfind(".")] or label
+                    size = int(f.get("size") or 0)
+                    if size:
+                        label = "%s（%s）" % (label, _format_size(size))
+                    label = tag + label
+                    if label in used:
+                        label = "%s ·%s" % (label, str(f.get("id"))[:4])
+                    used.add(label)
+                    eps.append("%s$%s" % (label, self._file_vid(
+                        share_id, pass_code, f.get("id"), name, size)))
+            if folders:
+                for f in folders[:10]:
+                    label = tag + "目录 " + self._clean_label(f.get("name"))
+                    if len(folders) == 1 and not videos:
+                        label = tag + "目录 " + self._clean_label(
+                            f.get("name")) + "（自动选片）"
+                    elif not videos:
+                        label = label + "（自动选片）"
+                    else:
+                        label = label + "（补漏）"
+                    if label in used:
+                        continue
+                    used.add(label)
+                    eps.append("%s$%s" % (label, self._lazy_vid(
+                        share_id, pass_code, f.get("id"))))
+            if not videos and not folders:
+                reason = self._short_err(err) or "暂无可播文件"
+                label = tag + "打开分享（%s）" % reason
+                eps.append("%s$%s" % (label, self._lazy_vid(
+                    share_id, pass_code, "")))
+        return eps
+
+    # ---------- 播放 ----------
+    def _pick_video(self, share_id, pass_code, parent_id):
+        deadline = time.time() + max(5.0, self.budget + 5)
+        if parent_id:
+            parent_id = str(parent_id)
+            queue = [(parent_id, 0)]
+            depth_max = 4
+            while queue:
+                pid, depth = queue.pop(0)
+                if time.time() > deadline:
+                    break
+                try:
+                    kids = self._list_dir(share_id, pass_code, pid)
+                except Exception:
+                    continue
+                vids = [f for f in kids if self._is_video(f.get("name"))]
+                if vids:
+                    return vids[0]
+                if depth < depth_max:
+                    for f in kids:
+                        if f.get("kind") == "drive#folder":
+                            queue.append((f.get("id"), depth + 1))
+            return None
+        videos, _folders, _err = self._walk(share_id, pass_code, "",
+                                            deadline)
+        if videos:
+            return videos[0]
+        return None
+
+    def _result(self, url, share_id="", pass_code="", file_id=""):
+        header = {"User-Agent": self._ua}
+        if not url:
+            return {"parse": 0, "jx": 0, "url": "", "header": header,
+                    "msg": "PikPak 取不到直链（分享过期／受限或需要提取码）"}
+        if self.use_proxy:
+            try:
+                proxy = _PkStreamProxy.instance()
+
+                def _refresh():
+                    fresh = self._resolve_file_url(share_id, pass_code,
+                                                   file_id, fresh=True)
+                    return fresh, {"User-Agent": self._ua}
+
+                sid = proxy.register(url, {"User-Agent": self._ua},
+                                     refresh=_refresh)
+                # 代理拉不到（比如这条线路需要走代理出网）就退回直链，
+                # 别让播放器对着一个 502 一直转圈
+                if sid and proxy.probe(sid):
+                    return {"parse": 0, "jx": 0,
+                            "url": "%s/s/%s" % (proxy.base_url(), sid),
+                            "header": {"User-Agent": self._ua}}
+            except Exception:
+                pass
+        return {"parse": 0, "jx": 0, "url": url,
+                "header": {"User-Agent": self._ua}}
+
+    def playerContent(self, pid):
+        pid = str(pid or "")
+        if pid.startswith(PK_FILE_PREFIX):
+            parts = pid[len(PK_FILE_PREFIX):].split("|")
+            share_id = parts[0] if parts else ""
+            pass_code = parts[1] if len(parts) > 1 else ""
+            file_id = parts[2] if len(parts) > 2 else ""
+            url = self._resolve_file_url(share_id, pass_code, file_id)
+            return self._result(url, share_id, pass_code, file_id)
+        if pid.startswith(PK_LAZY_PREFIX):
+            parts = pid[len(PK_LAZY_PREFIX):].split("|")
+            share_id = parts[0] if parts else ""
+            pass_code = parts[1] if len(parts) > 1 else ""
+            parent = parts[2] if len(parts) > 2 else ""
+            f = self._pick_video(share_id, pass_code, parent)
+            if not f:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "PikPak 分享里没找到视频文件"}
+            url = self._resolve_file_url(share_id, pass_code, f.get("id"))
+            return self._result(url, share_id, pass_code, f.get("id"))
+        return {"parse": 0, "jx": 0, "url": "", "header": {},
+                "msg": "无效的 PikPak 地址"}
+
+    def destroy(self):
+        return None
+
+
+_PIKPAK = PanPikpakSpider()
+
+
 def _headers():
     return {
         "User-Agent": UA,
@@ -4172,6 +5392,10 @@ def build_detail(post):
     vod["vod_director"] = ""
     vod["vod_content"] = text[:1200] or vod["vod_name"]
     vod["vod_lang"] = ""
+    try:
+        vod["_pk_links"] = _PIKPAK.parse_links(body)
+    except Exception:
+        vod["_pk_links"] = []
 
     froms, urls = [], []
 
@@ -4402,6 +5626,7 @@ class Spider:
     def __init__(self):
         self.p6 = Pan6Spider()
         self.p115 = Pan115Spider()
+        self.pkp = _PIKPAK
         self.ua = UA
         self.timeout = 20
         self.site_referer = HOST + "/"
@@ -4436,6 +5661,10 @@ class Spider:
             pass
         try:
             self.p115.init(extend)
+        except Exception:
+            pass
+        try:
+            self.pkp.init(extend)
         except Exception:
             pass
         ext = _ext_cfg
@@ -4558,6 +5787,7 @@ class Spider:
             arr = detail_data(vid)
             if arr:
                 self._attach_pans(arr[0])
+                self._attach_pikpak(arr[0])
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -4613,6 +5843,27 @@ class Spider:
             self._p6_prewarm_async(items)
         if "115盘" in names:
             self._p115_prewarm_async(items)
+
+    def _attach_pikpak(self, vod):
+        """帖子正文里的 mypikpak 分享链接 -> 单独的 PikPak 线路。
+        磁力那条线路保持原样，两边互不影响。"""
+        try:
+            links = vod.pop("_pk_links", None) or []
+        except Exception:
+            links = []
+        pk = getattr(self, "pkp", None) or _PIKPAK
+        if not links or not pk.enable:
+            return
+        try:
+            eps = pk.episodes(links)
+        except Exception:
+            eps = []
+        if not eps:
+            return
+        froms = [x for x in (vod.get("vod_play_from") or "").split("$$$") if x]
+        urls = [x for x in (vod.get("vod_play_url") or "").split("$$$") if x]
+        vod["vod_play_from"] = "$$$".join(["PikPak"] + froms)
+        vod["vod_play_url"] = "$$$".join(["#".join(eps)] + urls)
 
     def _attach_p6(self, vod):
         self._attach_pans(vod)
@@ -4692,6 +5943,10 @@ class Spider:
                 or pid.startswith(OFF_PREFIX_115)
                 or pid.startswith('115off:')):
                 return self.p115.playerContent(flag, ids, vipFlags)
+
+            if (pid.startswith(PK_FILE_PREFIX)
+                    or pid.startswith(PK_LAZY_PREFIX)):
+                return self.pkp.playerContent(pid)
 
             if pid.startswith('magnet:'):
                 return {'parse': 0, 'jx': 0, 'playUrl': '',
