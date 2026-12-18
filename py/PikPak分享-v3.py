@@ -89,6 +89,10 @@ _LOGO = _SHARE_BASE + "/pikpaklogo.png"
 _PAGE_SIZE = 48          # 与合集站网页一致
 _CATALOG_TTL = 1800      # 目录缓存 30 分钟
 _RECENT_MS = 7 * 24 * 60 * 60 * 1000
+# 目录落盘缓存：内存缓存只活一个进程，播放器重启就没了；
+# 落一份到 Download 目录，目录接口被 Cloudflare 拦的时候还能出列表。
+_CATALOG_CACHE_NAME = ".pikpak_catalog.cache.json"
+_CATALOG_CACHE_MAX = 12 * 1024 * 1024
 
 # 顺序与合集站图1页签一致，末尾加「分享收藏」
 _CATEGORIES = [
@@ -700,6 +704,10 @@ class Spider(_BaseSpider):
         self._fav_remote_cache = ""
         self._fav_remote_time = 0.0
         self._fav_ttl = 300
+        # 合集站目录：默认官方地址，ext 里可换镜像/代理
+        self._catalog_url = ""
+        self._catalog_proxy = ""
+        self._catalog_ver = ""
         # ext 兼容：JSON 里可给 fav_file/download_dir；纯链接文本作收藏种子
         ext_obj = extend
         if isinstance(extend, str) and extend.strip()[:1] in "[{":
@@ -729,6 +737,12 @@ class Spider(_BaseSpider):
                     str(folder), _FAV_FILE_NAME)
             seed = (ext_obj.get("ext") or ext_obj.get("links")
                     or ext_obj.get("shares") or "")
+            self._catalog_url = str(
+                ext_obj.get("catalog_url") or ext_obj.get("catalogUrl")
+                or ext_obj.get("目录地址") or "").strip()
+            self._catalog_proxy = str(
+                ext_obj.get("catalog_proxy") or ext_obj.get("catalogProxy")
+                or ext_obj.get("目录代理") or "").strip()
             if seed:
                 self._seed_text = self._seed_from_ext(seed)
         elif isinstance(extend, str) and "mypikpak.com/s/" in extend:
@@ -848,11 +862,13 @@ class Spider(_BaseSpider):
                                   pg, pagecount, total)
             return self._page([], pg, 1, 0)
         except Exception as e:
+            msg = str(e) or type(e).__name__
             return self._page([{
                 "vod_id": "err",
-                "vod_name": "加载失败: %s" % type(e).__name__,
+                "vod_name": "加载失败",
                 "vod_pic": _LOGO,
-                "vod_remarks": str(e)[:80],
+                "vod_remarks": msg[:60],
+                "vod_content": msg[:300],
                 "vod_tag": "file",
             }], 1, 1, 1)
 
@@ -1600,35 +1616,158 @@ class Spider(_BaseSpider):
         if (self._catalog_cache is not None
                 and now - self._catalog_time < _CATALOG_TTL):
             return self._catalog_cache
-        try:
-            resources = None
-            last_err = None
-            for _attempt in range(3):
+        last_err = None
+        resources = None
+        # 第一轮：带版本号（CDN 正常缓存路径，最不容易被 Cloudflare 当爬虫）
+        if not getattr(self, "_catalog_ver", ""):
+            self._refresh_catalog_ver()
+        for url in self._catalog_urls(first=True):
+            try:
+                raw = self._http_get_text(
+                    url, _SHARE_BASE + "/?lang=zh", timeout=30)
+                resources = self._decode_catalog(raw)
+                if resources:
+                    break
+                resources = None
+            except Exception as e:
+                last_err = e
+                resources = None
+        # 第二轮：版本号可能过期，重新取一次再试
+        if resources is None:
+            self._refresh_catalog_ver()
+            for url in self._catalog_urls(first=False):
                 try:
                     raw = self._http_get_text(
-                        _CATALOG_URL, _SHARE_BASE + "/?lang=zh",
-                        timeout=25)
+                        url, _SHARE_BASE + "/?lang=zh", timeout=30)
                     resources = self._decode_catalog(raw)
-                    break
+                    if resources:
+                        break
+                    resources = None
                 except Exception as e:
                     last_err = e
-                    time.sleep(0.6)
-            if resources is None:
-                raise last_err or ValueError("合集站目录解析失败")
-            blocked = self._blocked_share_ids()
-            items = []
-            for res in resources:
-                item = self._normalize_resource(res, blocked)
-                if item:
-                    items.append(item)
-            items.sort(key=lambda x: x["activity_ms"], reverse=True)
-        except Exception:
-            if self._catalog_cache is not None:
+                    resources = None
+        if resources is None:
+            # 目录接口被拦：先用上次落盘的目录，保证源还能用
+            disk = self._load_catalog_disk()
+            if disk:
+                self._catalog_cache = disk
+                self._catalog_time = now
+                return disk
+            if self._catalog_cache:
                 return self._catalog_cache
-            raise
+            raise ValueError(
+                "合集站目录暂时拉不到（%s）——挂代理或稍后重试，"
+                "分享收藏和搜索不受影响"
+                % (str(last_err)[:60] if last_err else "网络异常"))
+        blocked = self._blocked_share_ids()
+        items = []
+        for res in resources:
+            try:
+                item = self._normalize_resource(res, blocked)
+            except Exception:
+                item = None
+            if item:
+                items.append(item)
+        items.sort(key=lambda x: x["activity_ms"], reverse=True)
         self._catalog_cache = items
         self._catalog_time = now
+        self._save_catalog_disk(items)
         return items
+
+    def _catalog_urls(self, first=True):
+        """目录候选入口：官方地址带版本号 → 带时间戳 → 裸地址 → 代理。"""
+        base = str(getattr(self, "_catalog_url", "") or _CATALOG_URL).strip()
+        sep = "&" if "?" in base else "?"
+        ver = str(getattr(self, "_catalog_ver", "") or "").strip()
+        raw = []
+        if first:
+            if ver:
+                raw.append(base + sep + "v=" + ver)
+            raw.append(base + sep + "_t=%d" % int(time.time()))
+            raw.append(base)
+        else:
+            if ver:
+                raw.append(base + sep + "v=" + ver)
+            raw.append(base)
+        out = []
+        for u in raw:
+            if u not in out:
+                out.append(u)
+        proxy = str(getattr(self, "_catalog_proxy", "") or "").strip()
+        if proxy:
+            for u in list(out):
+                try:
+                    if "{url}" in proxy:
+                        p = proxy.replace(
+                            "{url}", urllib.parse.quote(u, safe=""))
+                    else:
+                        p = proxy.rstrip("/?&") + \
+                            ("&" if "?" in proxy else "?") + \
+                            "url=" + urllib.parse.quote(u, safe="")
+                except Exception:
+                    continue
+                if p not in out:
+                    out.append(p)
+        return out
+
+    def _refresh_catalog_ver(self):
+        """从首页拿 data.js 的版本号：带 ?v= 的地址正常走 CDN 缓存。"""
+        try:
+            html = self._http_get_text(
+                _SHARE_BASE + "/?lang=zh", _SHARE_BASE + "/", timeout=15)
+        except Exception:
+            self._catalog_ver = ""
+            return ""
+        m = re.search(r"data\.js\?v=([0-9a-zA-Z]+)", str(html or ""))
+        self._catalog_ver = m.group(1) if m else ""
+        return self._catalog_ver
+
+    def _catalog_cache_file(self):
+        try:
+            path = self._local_fav_file()
+        except Exception:
+            path = ""
+        folder = os.path.dirname(path) if path else ""
+        if not folder or (not os.path.isdir(folder)):
+            folder = ""
+            for d in _FAV_DIRS:
+                if os.path.isdir(d):
+                    folder = d
+                    break
+            if not folder:
+                folder = os.path.join("Download")
+        return os.path.join(folder, _CATALOG_CACHE_NAME)
+
+    def _load_catalog_disk(self):
+        try:
+            path = self._catalog_cache_file()
+            if not path or not os.path.isfile(path):
+                return None
+            if os.path.getsize(path) > _CATALOG_CACHE_MAX:
+                return None
+            with open(path, "r", encoding="utf-8",
+                      errors="ignore") as f:
+                data = json.load(f)
+            items = data.get("items") if isinstance(data, dict) else data
+            if isinstance(items, list) and items:
+                return items
+        except Exception:
+            pass
+        return None
+
+    def _save_catalog_disk(self, items):
+        try:
+            path = self._catalog_cache_file()
+            folder = os.path.dirname(path)
+            if folder and not os.path.isdir(folder):
+                os.makedirs(folder, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"ts": int(time.time()), "items": items}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
     def _blocked_share_ids(self):
         try:
@@ -1642,6 +1781,13 @@ class Spider(_BaseSpider):
     @staticmethod
     def _decode_catalog(raw):
         text = str(raw or "")
+        # 拿到网页而不是 JS：典型是 Cloudflare 挑战页 / 限流页，
+        # 直接判掉，免得 base64 解出乱七八糟的东西
+        stripped = text.lstrip("\ufeff \t\r\n")
+        if stripped[:1] == "<":
+            raise ValueError(
+                "合集站返回了网页（%d 字符，可能被 Cloudflare 拦）"
+                % len(text))
         payloads = re.findall(
             r"decodePayload\(\s*['\"]([^'\"]+)['\"]\s*\)", text)
         if not payloads:
@@ -2596,6 +2742,17 @@ class Spider(_BaseSpider):
                     "SHARE_DELETED": "这个分享已被删除",
                     "FORBIDDEN": "这个分享被 PikPak 限制访问",
                     "BANNED": "这个分享被 PikPak 限制访问",
+                    # PikPak 侧内容违规封禁：这个分享本身废了，
+                    # 换一个分享即可，不是源的问题
+                    "PROHIBITED": "这个分享已被 PikPak 封禁（内容违规），"
+                                  "换一个分享试试",
+                    "SHARE_PROHIBITED": "这个分享已被 PikPak 封禁"
+                                        "（内容违规），换一个分享试试",
+                    "SENSITIVE_RESOURCE": "这个分享被 PikPak 判定为敏感"
+                                          "资源，暂时打不开，换一个试试",
+                    "VIOLATION": "这个分享被 PikPak 判定违规，暂时打不开，"
+                                 "换一个试试",
+                    "AUDIT_FAILED": "这个分享正在审核中，过一会儿再试",
                 }
                 raise ValueError(known.get(
                     status, "分享状态 %s，暂时解析不了" % status))
