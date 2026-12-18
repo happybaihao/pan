@@ -1898,7 +1898,6 @@ class Spider:
             "receive_code": receive_code or "",
             "file_id": file_id,
         })
-        url = "https://pro.api.115.com/app/share/downurl"
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Content-Length": str(len(body)),
@@ -1908,7 +1907,24 @@ class Spider:
             "Referer": "https://115.com/",
             "Origin": "https://115.com",
         }
-        r = self.session.post(url, data=body, headers=headers, timeout=20)
+        # Android 上 pro.api.115.com 证书链校验常失败（SSLCertVerificationError）
+        # 对齐 pan115.js 用 http 端点；同时 verify=False 兜底 http 被重定向到 https 的场景
+        try:
+            import urllib3
+            urllib3.disable_warnings()
+        except Exception:
+            pass
+        r = None
+        last_err = None
+        for u in ("http://pro.api.115.com/app/share/downurl",
+                  "https://pro.api.115.com/app/share/downurl"):
+            try:
+                r = self.session.post(u, data=body, headers=headers, timeout=20, verify=False)
+                break
+            except Exception as e:
+                last_err = e
+        if r is None:
+            raise RuntimeError("115 分享直链请求失败: %s" % last_err)
         j = _safe_json(r.text, None)
         if not isinstance(j, dict):
             return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
