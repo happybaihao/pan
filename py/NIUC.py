@@ -3897,6 +3897,9 @@ PK_API_DRIVE = "https://api-drive.mypikpak.net"
 PK_API_USER = "https://user.mypikpak.net"
 PK_FILE_PREFIX = "pkf:"
 PK_LAZY_PREFIX = "pks:"
+PK_OFFLINE_PREFIX = "pkoff:"
+PK_OFFLINE_REDIRECT = "xlaccsdk01://callback?login_type=bind&state="
+PK_CLIENT_SECRET = "X0b0Q4LkwdGLnMVY"
 PK_LINK_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:mypikpak\.com|mypikpak\.net|pikpak\.com)"
     r"/s/([A-Za-z0-9_\-]{5,})(?:\?([^\s\"'<>）)】]*))?", re.I)
@@ -4503,6 +4506,19 @@ class PanPikpakSpider:
         self._root_cache = {}
         self._url_cache = {}
         self._lock = threading.RLock()
+        # 账号 / 云下载（离线）相关
+        self.offline_user = ""
+        self.offline_pass = ""
+        self.raw_token = ""
+        self.access_token = ""
+        self.refresh_token = ""
+        self.token_exp = 0.0
+        self.offline_enable = True
+        self.offline_wait = 14
+        self.offline_quota_guard = True
+        self.offline_cache_dir = "_niuc_cache"
+        self._offline_tasks = {}
+        self._offline_lock = threading.RLock()
 
     # ---------- 配置 ----------
     def init(self, extend=""):
@@ -4545,6 +4561,34 @@ class PanPikpakSpider:
         self.req_timeout = _num(("pikpak_timeout", "pikpakTimeout"),
                                 12, 5, 40)
         self.use_proxy = _flag(("pikpak_proxy", "pikpakProxy"), True)
+
+        # 账号 / 云下载：只填一个 token 也行，填账号密码也行
+        def _text(keys):
+            for k in keys:
+                v = ext.get(k)
+                if v is not None and str(v).strip():
+                    return str(v).strip()
+            return ""
+
+        self.offline_user = _text(("pikpak_user", "pikpakUser",
+                                   "pikpak_username", "pikpakUsername"))
+        self.offline_pass = _text(("pikpak_pass", "pikpakPass",
+                                   "pikpak_password", "pikpakPassword"))
+        self.raw_token = _text(("pikpak_refresh_token", "pikpakRefreshToken",
+                                "pikpak_access_token", "pikpakAccessToken",
+                                "pikpak_token", "pikpakToken"))
+        self.offline_enable = _flag(("pikpak_offline", "pikpakOffline",
+                                     "enableOfflinePikpak"), True)
+        self.offline_wait = _num(("pikpak_wait", "pikpakWait"), 14, 5, 60)
+        self.offline_quota_guard = _flag(
+            ("pikpak_quota_guard", "pikpakQuotaGuard"), True)
+        try:
+            d = str(ext.get("pikpak_cache_dir")
+                    or ext.get("pikpakCacheDir") or "").strip()
+            if d:
+                self.offline_cache_dir = d
+        except Exception:
+            pass
         if not self._ua:
             self._ua = self._build_ua()
         return None
@@ -4990,6 +5034,315 @@ class PanPikpakSpider:
                     share_id, pass_code, "")))
         return eps
 
+
+    # ---------- 账号 / 云下载（离线） ----------
+    @property
+    def offline_ready(self):
+        """配了账号或 token 才算开启离线线路。"""
+        if not self.offline_enable:
+            return False
+        return bool(self.raw_token or (self.offline_user and self.offline_pass))
+
+    @staticmethod
+    def _magnet_hash(magnet):
+        m = re.search(r"btih:([A-Za-z0-9]+)", str(magnet or ""), re.I)
+        return (m.group(1) if m else "").lower()
+
+    def _api_req(self, url, method="GET", body=None, token=""):
+        headers = {"User-Agent": self._ua, "X-Client-ID": PK_CLIENT_ID,
+                   "X-Device-ID": self.device,
+                   "Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method)
+        try:
+            raw = self._open(req)
+        except urllib.error.HTTPError as e:
+            # 400/401 这类是业务错误，body 里有人话原因，别丢成 HTTP Error
+            try:
+                raw = e.read()
+            except Exception:
+                return {"error_description": "HTTP %s" % e.code}
+        try:
+            return json.loads(raw.decode("utf-8", "ignore"))
+        except Exception:
+            return {}
+
+    def _signin(self):
+        user = self.offline_user
+        ts = str(int(time.time() * 1000))
+        s = PK_CLIENT_ID + PK_VERSION + PK_PACKAGE + self.device + ts
+        for a in PK_ALGOS:
+            s = hashlib.md5((s + a).encode()).hexdigest()
+        meta = {"client_version": PK_VERSION, "package_name": PK_PACKAGE,
+                "user_id": "", "timestamp": ts, "captcha_sign": "1." + s,
+                "username": user}
+        redirect = PK_OFFLINE_REDIRECT + ts
+        cap = ""
+        try:
+            j = self._api_req(
+                PK_API_USER + "/v1/shield/captcha/init", "POST",
+                json.dumps({"action": "POST:/v1/auth/signin",
+                            "captcha_token": "",
+                            "client_id": PK_CLIENT_ID,
+                            "device_id": self.device,
+                            "meta": meta,
+                            "redirect_uri": redirect}).encode())
+            cap = (j or {}).get("captcha_token") or ""
+        except Exception:
+            cap = ""
+        if not cap:
+            # 拿不到 captcha token 时先照样打一次，让服务端回真实原因
+            cap = ""
+        body = json.dumps({"client_id": PK_CLIENT_ID,
+                           "client_secret": PK_CLIENT_SECRET,
+                           "grant_type": "password",
+                           "username": user,
+                           "password": self.offline_pass,
+                           "captcha_token": cap,
+                           "redirect_uri": redirect}).encode()
+        j = self._api_req(PK_API_USER + "/v1/auth/signin", "POST", body)
+        tok = (j or {}).get("access_token") or ""
+        if not tok:
+            err = ((j or {}).get("error_description")
+                   or (j or {}).get("error") or "未知原因")
+            if "captcha" in str(err).lower():
+                err = ("登录需要完成安全验证（机房/陌生网络会被风控）。"
+                       "请改用 pikpak_refresh_token 或 pikpak_access_token")
+            raise ValueError("PikPak 登录失败：%s" % err)
+        with self._lock:
+            self.access_token = tok
+            rt = (j or {}).get("refresh_token") or ""
+            if rt:
+                self.refresh_token = rt
+            self.token_exp = time.time() + int(
+                (j or {}).get("expires_in") or 7200)
+        return tok
+
+    def _refresh_access(self):
+        if not self.refresh_token:
+            return ""
+        body = json.dumps({"client_id": PK_CLIENT_ID,
+                           "client_secret": PK_CLIENT_SECRET,
+                           "grant_type": "refresh_token",
+                           "refresh_token": self.refresh_token}).encode()
+        j = self._api_req(PK_API_USER + "/v1/auth/token", "POST", body)
+        tok = (j or {}).get("access_token") or ""
+        if tok:
+            with self._lock:
+                self.access_token = tok
+                rt = (j or {}).get("refresh_token") or ""
+                if rt:
+                    self.refresh_token = rt
+                self.token_exp = time.time() + int(
+                    (j or {}).get("expires_in") or 7200)
+        return tok
+
+    def _auth(self):
+        """拿到可用的 access_token；没配置账号返回空串。"""
+        with self._lock:
+            if self.access_token and time.time() < self.token_exp - 60:
+                return self.access_token
+        if self.refresh_token:
+            try:
+                if self._refresh_access():
+                    return self.access_token
+            except Exception:
+                pass
+        if self.raw_token and not (self.offline_user and self.offline_pass):
+            # 直接贴的 access_token：先当可用，401 时再报错
+            with self._lock:
+                self.access_token = self.raw_token
+                self.token_exp = time.time() + 1800
+            return self.access_token
+        if self.offline_user and self.offline_pass:
+            return self._signin()
+        return ""
+
+    def offline_add(self, magnet):
+        tok = self._auth()
+        if not tok:
+            raise ValueError("未配置 PikPak 账号")
+        body = json.dumps({
+            "kind": "drive#file", "name": "", "parent_id": "",
+            "params": {"predict_speed": "NORMAL",
+                       "with_thumbnail": "true",
+                       "url": magnet}}).encode()
+        j = self._api_req(PK_API_DRIVE + "/drive/v1/files", "POST", body, tok)
+        tid = (j or {}).get("id") or (j or {}).get("task_id") or ""
+        if not tid:
+            code = (j or {}).get("error_code")
+            if code in (16, 401) or "authenticat" in str(
+                    (j or {}).get("error") or "").lower():
+                with self._lock:
+                    self.access_token = ""
+                    self.token_exp = 0.0
+                raise ValueError(
+                    "PikPak 登录已失效（token 过期或被踢），"
+                    "请更新 pikpak_refresh_token 或账号密码")
+            err = ((j or {}).get("error_description")
+                   or (j or {}).get("error") or "提交失败")
+            raise ValueError("PikPak 云下载提交失败：%s" % err)
+        ih = self._magnet_hash(magnet)
+        if ih:
+            with self._offline_lock:
+                self._offline_tasks[ih] = tid
+        return tid
+
+    def offline_task(self, tid):
+        tok = self._auth()
+        if not tok or not tid:
+            return {}
+        url = (PK_API_DRIVE + "/drive/v1/tasks/"
+               + urllib.parse.quote(str(tid)))
+        return self._api_req(url, "GET", None, tok) or {}
+
+    def offline_find(self, ih):
+        tok = self._auth()
+        if not tok or not ih:
+            return {}
+        qs = urllib.parse.urlencode({"type": "offline", "page_size": "100",
+                                     "limit": "100"})
+        try:
+            j = self._api_req(PK_API_DRIVE + "/drive/v1/tasks?" + qs,
+                              "GET", None, tok)
+        except Exception:
+            return {}
+        for t in (j or {}).get("tasks") or []:
+            try:
+                u = ((t.get("params") or {}).get("url") or "")
+            except Exception:
+                u = ""
+            if self._magnet_hash(u) == ih:
+                return t
+        return {}
+
+    def offline_url(self, file_id):
+        tok = self._auth()
+        if not tok or not file_id:
+            return ""
+        qs = urllib.parse.urlencode({"thumbnail_size": "SIZE_LARGE",
+                                     "with_audit": "true"})
+        url = (PK_API_DRIVE + "/drive/v1/files/"
+               + urllib.parse.quote(str(file_id)) + "?" + qs)
+        j = self._api_req(url, "GET", None, tok)
+        link = (j or {}).get("web_content_link") or ""
+        if not link and (j or {}).get("medias"):
+            try:
+                link = ((j["medias"][0] or {}).get("link") or {}).get("url") or ""
+            except Exception:
+                link = ""
+        return link
+
+    @staticmethod
+    def _pct(task):
+        try:
+            p = float((task or {}).get("progress") or 0)
+        except (TypeError, ValueError):
+            p = 0.0
+        if p <= 1:
+            p *= 100
+        return int(max(0, min(100, p)))
+
+    def offline_episodes(self, magnets):
+        """磁力 -> PikPak盘 线路（每集一个磁力）。"""
+        if not self.offline_ready or not magnets:
+            return []
+        eps, used = [], set()
+        for i, m in enumerate(magnets[:20]):
+            m = str(m or "").strip()
+            if not m.lower().startswith("magnet:") or m in used:
+                continue
+            used.add(m)
+            try:
+                raw = base64.b64encode(m.encode("utf-8")).decode("ascii")
+            except Exception:
+                continue
+            label = "磁力%d" % (len(eps) + 1)
+            ih = self._magnet_hash(m)
+            if ih:
+                label = "%s · %s" % (label, ih[:8])
+            eps.append("%s$%s%s" % (label, PK_OFFLINE_PREFIX, raw))
+        return eps
+
+    def offline_play(self, pid):
+        raw = str(pid or "")[len(PK_OFFLINE_PREFIX):]
+        try:
+            magnet = base64.b64decode(raw.encode("ascii")).decode("utf-8")
+        except Exception:
+            magnet = ""
+        if not magnet.lower().startswith("magnet:"):
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "无效的磁力链接"}
+        try:
+            tok = self._auth()
+        except Exception as e:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": str(e)}
+        if not tok:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": ("未配置 PikPak 账号：ext 填 pikpak_user + pikpak_pass，"
+                            "或直接填 pikpak_refresh_token")}
+        ih = self._magnet_hash(magnet)
+        task = {}
+        with self._offline_lock:
+            tid = self._offline_tasks.get(ih) if ih else ""
+        if tid:
+            try:
+                task = self.offline_task(tid)
+            except Exception:
+                task = {}
+        if not task and ih:
+            try:
+                task = self.offline_find(ih)
+            except Exception:
+                task = {}
+        if not task:
+            try:
+                tid = self.offline_add(magnet)
+            except Exception as e:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": str(e)}
+            # 秒传命中时立刻就是 COMPLETE，先等一小会儿，别让用户点两次
+            deadline = time.time() + max(3.0, float(self.offline_wait))
+            while tid and time.time() < deadline:
+                time.sleep(1.2)
+                try:
+                    task = self.offline_task(tid)
+                except Exception:
+                    task = {}
+                if str((task or {}).get("phase") or "") == \
+                        "PHASE_TYPE_COMPLETE":
+                    break
+            if not task or str((task or {}).get("phase") or "") != \
+                    "PHASE_TYPE_COMPLETE":
+                pct = self._pct(task) if task else 0
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": ("已提交 PikPak 云下载（%d%%），"
+                                "下完再点一次就能播" % pct)}
+        phase = str((task or {}).get("phase") or "")
+        if phase != "PHASE_TYPE_COMPLETE":
+            pct = self._pct(task)
+            name = str((task or {}).get("name") or "").strip()
+            tip = "PikPak 云端下载中（%d%%）" % pct
+            if name:
+                tip = "%s：%s" % (name, tip)
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": tip + "，下完再点一次就能播"}
+        file_id = str((task or {}).get("file_id") or "")
+        link = ""
+        if file_id:
+            try:
+                link = self.offline_url(file_id)
+            except Exception:
+                link = ""
+        if not link:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "PikPak 已下载完成，但取不到直链（文件可能被限制）"}
+        return {"parse": 0, "jx": 0, "url": link,
+                "header": {"User-Agent": self._ua}}
+
     # ---------- 播放 ----------
     def _pick_video(self, share_id, pass_code, parent_id):
         deadline = time.time() + max(5.0, self.budget + 5)
@@ -5055,6 +5408,8 @@ class PanPikpakSpider:
             file_id = parts[2] if len(parts) > 2 else ""
             url = self._resolve_file_url(share_id, pass_code, file_id)
             return self._result(url, share_id, pass_code, file_id)
+        if pid.startswith(PK_OFFLINE_PREFIX):
+            return self.offline_play(pid)
         if pid.startswith(PK_LAZY_PREFIX):
             parts = pid[len(PK_LAZY_PREFIX):].split("|")
             share_id = parts[0] if parts else ""
@@ -5788,6 +6143,7 @@ class Spider:
             if arr:
                 self._attach_pans(arr[0])
                 self._attach_pikpak(arr[0])
+                self._attach_pikpak_offline(arr[0])
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -5864,6 +6220,35 @@ class Spider:
         urls = [x for x in (vod.get("vod_play_url") or "").split("$$$") if x]
         vod["vod_play_from"] = "$$$".join(["PikPak"] + froms)
         vod["vod_play_url"] = "$$$".join(["#".join(eps)] + urls)
+
+    def _attach_pikpak_offline(self, vod):
+        """磁力 -> PikPak盘 线路（登录账号云端下载，下完取直链）。
+        分享链接那条「PikPak」线路不受影响，两边独立。"""
+        pk = getattr(self, "pkp", None) or _PIKPAK
+        try:
+            if not pk.offline_ready:
+                return
+        except Exception:
+            return
+        try:
+            raw = (vod.get("vod_play_url") or "").replace("$$$", "\n")
+            magnets = pick_magnets(raw)
+        except Exception:
+            magnets = []
+        if not magnets:
+            return
+        try:
+            eps = pk.offline_episodes(magnets)
+        except Exception:
+            eps = []
+        if not eps:
+            return
+        froms = [x for x in (vod.get("vod_play_from") or "").split("$$$")
+                 if x]
+        urls = [x for x in (vod.get("vod_play_url") or "").split("$$$")
+                if x]
+        vod["vod_play_from"] = "$$$".join(froms + ["PikPak盘"])
+        vod["vod_play_url"] = "$$$".join(urls + ["#".join(eps)])
 
     def _attach_p6(self, vod):
         self._attach_pans(vod)
@@ -5945,7 +6330,8 @@ class Spider:
                 return self.p115.playerContent(flag, ids, vipFlags)
 
             if (pid.startswith(PK_FILE_PREFIX)
-                    or pid.startswith(PK_LAZY_PREFIX)):
+                    or pid.startswith(PK_LAZY_PREFIX)
+                    or pid.startswith(PK_OFFLINE_PREFIX)):
                 return self.pkp.playerContent(pid)
 
             if pid.startswith('magnet:'):
