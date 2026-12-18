@@ -542,6 +542,9 @@ _SHARE_TXT_CACHE: Dict[str, Any] = {
     "key": None, "mtime": None, "shares": [], "by_code": {},
     "cats": [], "self_title": "", "api_shares": [],
 }
+# 远程 share_txt（http/https）内存缓存：url -> {"at": ts, "text": str, "store": store}
+_SHARE_URL_CACHE: Dict[str, Any] = {}
+SHARE_URL_CACHE_SECONDS = 300
 
 
 def _empty_share_store(path: str = "") -> Dict[str, Any]:
@@ -551,35 +554,12 @@ def _empty_share_store(path: str = "") -> Dict[str, Any]:
     }
 
 
-def _load_share_txt(path: str) -> Dict[str, Any]:
-    """按 mtime 缓存解析 115share.txt；返回 shares/by_code/cats/self_title/api_shares"""
-    try:
-        st = os.stat(path)
-    except Exception:
-        if _SHARE_TXT_CACHE.get("key") == path:
-            _SHARE_TXT_CACHE.update({
-                "key": None, "mtime": None, "shares": [], "by_code": {},
-                "cats": [], "self_title": "", "api_shares": [],
-            })
-        return _empty_share_store(path)
-
-    mtime = st.st_mtime_ns
-    if _SHARE_TXT_CACHE.get("key") == path and _SHARE_TXT_CACHE.get("mtime") == mtime:
-        cached = dict(_SHARE_TXT_CACHE)
-        cached["path"] = path
-        return cached
-
-    try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-            text = f.read()
-    except Exception:
-        return _empty_share_store(path)
-
+def _parse_share_store_text(text: str, path: str = "") -> Dict[str, Any]:
     shares: List[Dict[str, Any]] = []
     by_code: Dict[str, Dict[str, Any]] = {}
     cat_count: Dict[str, int] = {}
     self_title = ""
-    for raw in re.split(r"\r?\n", text):
+    for raw in re.split(r"\r?\n", str(text or "")):
         s = _parse_share_line(raw)
         if not s:
             continue
@@ -599,23 +579,89 @@ def _load_share_txt(path: str) -> Dict[str, Any]:
         for name, n in sorted(cat_count.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
     api_shares = [s for s in shares if s.get("flag") == 1]
+    return {
+        "path": path, "shares": shares, "by_code": by_code, "cats": cats,
+        "self_title": self_title, "api_shares": api_shares,
+    }
 
+
+def _fetch_share_txt_url(url: str) -> str:
+    """下载远程 share_txt，失败返回空串"""
+    headers = {"User-Agent": WEB_UA, "Accept": "text/plain,*/*"}
+    try:
+        if requests:
+            r = requests.get(url, headers=headers, timeout=15)
+            if r.status_code < 200 or r.status_code >= 300:
+                return ""
+            return r.text or ""
+        import urllib.request
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _load_share_txt(path: str) -> Dict[str, Any]:
+    """解析 115share.txt；支持本地路径（按 mtime 缓存）和 http(s) URL（按 TTL 缓存）"""
+    p = _to_text(path)
+    if re.match(r"^https?://", p, flags=re.I):
+        cached = _SHARE_URL_CACHE.get(p)
+        now = time.time()
+        if cached and now - cached.get("at", 0) < SHARE_URL_CACHE_SECONDS:
+            return cached["store"]
+        text = _fetch_share_txt_url(p)
+        if not text:
+            # 远程拉取失败：有旧缓存先用旧的，避免网络抖动直接变空
+            if cached:
+                return cached["store"]
+            return _empty_share_store(p)
+        store = _parse_share_store_text(text, p)
+        _SHARE_URL_CACHE[p] = {"at": now, "text": text, "store": store}
+        return store
+
+    try:
+        st = os.stat(p)
+    except Exception:
+        if _SHARE_TXT_CACHE.get("key") == p:
+            _SHARE_TXT_CACHE.update({
+                "key": None, "mtime": None, "shares": [], "by_code": {},
+                "cats": [], "self_title": "", "api_shares": [],
+            })
+        return _empty_share_store(p)
+
+    mtime = st.st_mtime_ns
+    if _SHARE_TXT_CACHE.get("key") == p and _SHARE_TXT_CACHE.get("mtime") == mtime:
+        cached = dict(_SHARE_TXT_CACHE)
+        cached["path"] = p
+        return cached
+
+    try:
+        with open(p, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        return _empty_share_store(p)
+
+    store = _parse_share_store_text(text, p)
     _SHARE_TXT_CACHE.update({
-        "key": path, "mtime": mtime, "shares": shares, "by_code": by_code,
-        "cats": cats, "self_title": self_title, "api_shares": api_shares,
+        "key": p, "mtime": mtime, "shares": store["shares"], "by_code": store["by_code"],
+        "cats": store["cats"], "self_title": store["self_title"], "api_shares": store["api_shares"],
     })
-    out = dict(_SHARE_TXT_CACHE)
-    out["path"] = path
-    return out
+    return store
 
 
 def _resolve_share_txt_path(explicit: str = "") -> str:
     here = os.path.dirname(os.path.abspath(__file__))
+    explicit = _to_text(explicit)
+    if re.match(r"^https?://", explicit, flags=re.I):
+        return explicit
     cands = []
     if explicit:
         cands.append(explicit)
     env_path = _env("MY115_SHARE_TXT") or _env("SHARE115_TXT")
     if env_path:
+        if re.match(r"^https?://", env_path, flags=re.I):
+            return env_path.strip()
         cands.append(env_path)
     cands.extend([
         os.path.join(here, "115share.txt"),
