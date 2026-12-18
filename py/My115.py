@@ -1,11 +1,35 @@
 # -*- coding: utf-8 -*-
+"""
+My115 —— 115 个人网盘 + 115 分享（移植自 YingBox sites/115分享.js + pan/drivers/pan115.js）
+
+功能：
+  1) 我的115网盘（原有）：Cookie 列个人盘 /files、搜个人盘 /files/search、
+     播放用 pickcode → proapi.115.com/app/chrome/downurl（m115 加密）
+  2) 115分享（新增）：
+     - 读取 data/115share.txt（`分享码?password=xx 分类|标题 [flag]`，self 行忽略）
+     - 首页/分类聚合分享卡片；搜索 = 本地标题/分类/分享码匹配 + flag=1 行调用
+       webapi.115.com/share/search 做分享内文件级搜索
+     - 详情：webapi.115.com/share/snap 实时列目录/递归找视频 → 多线路多集
+     - 目录下钻：vod_tag=folder，点文件夹走 categoryContent(tid=s115:.../sd115:...)
+     - 播放：分享直链 pro.api.115.com/app/share/downurl（m115 加密，复用本文件加解密）
+
+extend(JSON) 可选配置：
+  {"cookie": "115 完整 Cookie（含 UID=...）",
+   "share_txt": "115share.txt 路径，可省略（自动在脚本目录及 ../data 查找）",
+   "block_words": "屏蔽词，逗号/换行分隔或 txt 路径（可选）",
+   "share_search": true,          # 是否在搜索时调用分享内文件搜索，默认 true
+   "cleanup_receive": false,      # 播放取链后是否清理「最近接收」副本，默认 false（有删除风险）
+   "security_code": ""}           # cleanup_receive=true 时可传回收站安全码
+
+环境变量：Y115_COOKIE / MY115_COOKIE（Cookie）、MY115_SHARE_TXT（txt 路径）
+"""
 import os
 import re
 import json
 import time
 import base64
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode, parse_qs, urlparse
 
 try:
     import requests
@@ -24,9 +48,26 @@ VIDEO_EXTS = (
     ".rmvb", ".iso",
 )
 
+# 115 分享支持的视频后缀（对齐 115分享.js）
+SHARE_VIDEO_EXTS = set([
+    "mkv", "mp4", "iso", "ts", "flv", "avi", "rmvb", "m2ts", "m4v", "webm",
+    "mpg", "mpeg", "wmv", "mov", "vob", "rm", "mp2", "m2v", "ogm", "divx",
+    "mts", "f4v", "asf", "3gp", "mpegts", "m3u8",
+])
+
+SHARE_PAGE_SIZE = 20
+SHARE_MAX_EPISODES = 500
+SHARE_SEARCH_LIMIT = 12
+SHARE_API_TIMEOUT = 6.5
+SHARE_API_CACHE_SECONDS = 60
+SHARE_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)(?:\?password=([^|\s]*))?\s+(\S+)\s*(.*)$")
+
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 BROWSER_UA = WEB_UA + " 115Browser/36.0.0 Chromium/125.0"
+# 分享接口 UA（对齐 115分享.js / pan115.js，较新的 115Browser 标识）
+SHARE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36 115Browser/26.0.7.2")
 
 _BASE_HEADERS = {
     "User-Agent": BROWSER_UA,
@@ -46,7 +87,7 @@ SEARCH_HEADERS = {
 }
 
 DEFAULT_COOKIE = (
-    ""#115ck
+    ""  # 115ck
 )
 
 RSA_N = 0x8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b8602136477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad6338c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f10a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683
@@ -76,6 +117,21 @@ def _env(name: str, default: str = "") -> str:
 
 def _to_text(v: Any) -> str:
     return str(v or "").strip()
+
+
+def _as_bool(v: Any, default: bool = False) -> bool:
+    if v is None or v == "":
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on", "enable", "enabled"):
+        return True
+    if s in ("0", "false", "no", "off", "disable", "disabled"):
+        return False
+    return default
 
 
 def _safe_json(text: Any, fallback: Optional[Any] = None) -> Any:
@@ -117,6 +173,12 @@ def _format_size(size: Any) -> str:
     return "%.*f%s" % (fixed, val, units[idx])
 
 
+def _fmt_size_opt(size: Any) -> str:
+    """分享展示用：<=0 返回空串（对齐 115分享.js fmtSize）"""
+    n = _safe_int(size, 0)
+    return _format_size(n) if n > 0 else ""
+
+
 def _deep_find(obj: Any, keys: tuple) -> str:
     """在 dict/list 中深度优先查找第一个命中的非空字符串。"""
     if isinstance(obj, dict):
@@ -134,6 +196,118 @@ def _deep_find(obj: Any, keys: tuple) -> str:
             if r:
                 return r
     return ""
+
+
+def _b64u_encode(s: str) -> str:
+    return base64.urlsafe_b64encode(str(s).encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _b64u_decode(s: str) -> str:
+    s = str(s or "")
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(s + pad).decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def _share_url_of(share_code: str, receive_code: str) -> str:
+    pwd = _to_text(receive_code)
+    return "https://115.com/s/%s%s" % (
+        share_code, ("?password=" + quote(pwd, safe="")) if pwd else ""
+    )
+
+
+def _parse_share_link(url: str) -> tuple:
+    """从 115 分享链接解析 (share_code, receive_code)"""
+    u = _to_text(url)
+    m = re.search(r"/s/([A-Za-z0-9_-]+)", u)
+    if not m:
+        return "", ""
+    code = m.group(1)
+    pwd = ""
+    try:
+        qs = parse_qs(urlparse(u).query)
+        pwd = (qs.get("password") or qs.get("pwd") or [""])[0]
+    except Exception:
+        pwd = ""
+    return code, pwd
+
+
+def _share_play_token(share_url: str, fid: str, name: str = "", size: Any = 0) -> str:
+    """播放参数：S115: + base64url({"u": share_url, "f": fid, "n": name, "s": size})，不含 $ 等分隔符"""
+    obj: Dict[str, Any] = {"u": share_url, "f": str(fid)}
+    if name:
+        obj["n"] = str(name)
+    if _safe_int(size, 0) > 0:
+        obj["s"] = _safe_int(size, 0)
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return "S115:" + _b64u_encode(raw)
+
+
+def _decode_share_play_token(token: str) -> tuple:
+    """返回 (share_url, fid, name, size)"""
+    t = _to_text(token)
+    if not t.startswith("S115:"):
+        return "", "", "", 0
+    raw = _b64u_decode(t[5:])
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return "", "", "", 0
+    if not isinstance(obj, dict):
+        return "", "", "", 0
+    return (
+        _to_text(obj.get("u")),
+        _to_text(obj.get("f")),
+        _to_text(obj.get("n")),
+        _safe_int(obj.get("s"), 0),
+    )
+
+
+def _is_share_video_name(name: str) -> bool:
+    m = re.search(r"\.([a-z0-9]{2,5})$", _to_text(name), flags=re.I)
+    return bool(m and m.group(1).lower() in SHARE_VIDEO_EXTS)
+
+
+def _strip_html(s: Any) -> str:
+    return re.sub(r"<[^>]+>", "", str(s or ""))
+
+
+def _natural_key(s: Any) -> list:
+    parts = re.split(r"(\d+)", str(s or ""))
+    out = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            out.append((0, int(p)))
+        else:
+            out.append((1, p.lower()))
+    return out
+
+
+def _pick_ep_no(file_name: Any) -> Optional[int]:
+    s = re.sub(r"\.[a-z0-9]{2,5}$", "", str(file_name or ""), flags=re.I)
+    m = re.search(r"第\s*(\d+)\s*[集话期]", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"S\d{1,2}[Ee](\d{1,4})", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b[Ee][Pp]?[\s._-]*(\d{1,4})\b", s)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"^(\d{1,4})(?!\d)", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"[\s._\-(](\d{1,3})\b", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d{1,3})\s*$", s)
+    if m:
+        return int(m.group(1))
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +489,151 @@ def _set_cookie_text(set_cookie):
 
 
 # ---------------------------------------------------------------------------
+# 115分享：115share.txt 解析与索引（对齐 115分享.js）
+# ---------------------------------------------------------------------------
+def _parse_share_line(raw: Any) -> Optional[Dict[str, Any]]:
+    line = _to_text(raw)
+    if not line or line.startswith("#"):
+        return None
+    if re.match(r"^self\b", line, flags=re.I):
+        m = re.match(r"^self\s+(\S+)(?:\s+(\d+))?", line)
+        return {
+            "self": True,
+            "title": (m.group(1) if m else "我的115网盘") or "我的115网盘",
+            "flag": int(m.group(2)) if (m and m.group(2)) else 1,
+        }
+
+    m = SHARE_LINE_RE.match(line)
+    if not m:
+        return None
+    share_code = m.group(1)
+    receive_code = m.group(2) or ""
+    rest = m.group(3) or ""
+    tail = (m.group(4) or "").strip()
+
+    category = ""
+    title = ""
+    if "|" in rest:
+        i = rest.index("|")
+        category = rest[:i].strip()
+        title = rest[i + 1:].strip()
+    else:
+        title = rest
+    flag_match = re.match(r"^(\d+)\s*(.*)$", tail)
+    if flag_match and not title:
+        title = tail
+    flag = int(flag_match.group(1)) if flag_match else 0
+    if not title:
+        title = share_code
+    if not category:
+        category = "未分类"
+    return {
+        "share_code": share_code,
+        "receive_code": receive_code,
+        "category": category,
+        "title": title,
+        "flag": flag,
+        "share_url": _share_url_of(share_code, receive_code),
+        "id": "s115:" + share_code,
+    }
+
+
+_SHARE_TXT_CACHE: Dict[str, Any] = {
+    "key": None, "mtime": None, "shares": [], "by_code": {},
+    "cats": [], "self_title": "", "api_shares": [],
+}
+
+
+def _empty_share_store(path: str = "") -> Dict[str, Any]:
+    return {
+        "path": path, "shares": [], "by_code": {}, "cats": [],
+        "self_title": "", "api_shares": [],
+    }
+
+
+def _load_share_txt(path: str) -> Dict[str, Any]:
+    """按 mtime 缓存解析 115share.txt；返回 shares/by_code/cats/self_title/api_shares"""
+    try:
+        st = os.stat(path)
+    except Exception:
+        if _SHARE_TXT_CACHE.get("key") == path:
+            _SHARE_TXT_CACHE.update({
+                "key": None, "mtime": None, "shares": [], "by_code": {},
+                "cats": [], "self_title": "", "api_shares": [],
+            })
+        return _empty_share_store(path)
+
+    mtime = st.st_mtime_ns
+    if _SHARE_TXT_CACHE.get("key") == path and _SHARE_TXT_CACHE.get("mtime") == mtime:
+        cached = dict(_SHARE_TXT_CACHE)
+        cached["path"] = path
+        return cached
+
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except Exception:
+        return _empty_share_store(path)
+
+    shares: List[Dict[str, Any]] = []
+    by_code: Dict[str, Dict[str, Any]] = {}
+    cat_count: Dict[str, int] = {}
+    self_title = ""
+    for raw in re.split(r"\r?\n", text):
+        s = _parse_share_line(raw)
+        if not s:
+            continue
+        if s.get("self"):
+            if not self_title:
+                self_title = s.get("title") or ""
+            continue
+        code = s["share_code"]
+        if code in by_code:
+            continue
+        by_code[code] = s
+        shares.append(s)
+        cat_count[s["category"]] = cat_count.get(s["category"], 0) + 1
+
+    cats = [
+        {"type_id": "c:" + name, "type_name": "%s(%d)" % (name, n), "name": name, "n": n}
+        for name, n in sorted(cat_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    api_shares = [s for s in shares if s.get("flag") == 1]
+
+    _SHARE_TXT_CACHE.update({
+        "key": path, "mtime": mtime, "shares": shares, "by_code": by_code,
+        "cats": cats, "self_title": self_title, "api_shares": api_shares,
+    })
+    out = dict(_SHARE_TXT_CACHE)
+    out["path"] = path
+    return out
+
+
+def _resolve_share_txt_path(explicit: str = "") -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cands = []
+    if explicit:
+        cands.append(explicit)
+    env_path = _env("MY115_SHARE_TXT") or _env("SHARE115_TXT")
+    if env_path:
+        cands.append(env_path)
+    cands.extend([
+        os.path.join(here, "115share.txt"),
+        os.path.join(here, "data", "115share.txt"),
+        os.path.join(here, "..", "data", "115share.txt"),
+        os.path.join(here, "..", "tvlib", "115share.txt"),
+        os.path.join(here, "..", "115share.txt"),
+    ])
+    for p in cands:
+        try:
+            if p and os.path.isfile(p):
+                return os.path.abspath(p)
+        except Exception:
+            continue
+    return os.path.abspath(cands[0]) if cands else os.path.join(here, "115share.txt")
+
+
+# ---------------------------------------------------------------------------
 # 条目映射
 # ---------------------------------------------------------------------------
 def _is_folder(item):
@@ -407,6 +726,17 @@ class Spider:
         self.host = "https://115.com"
         self.extend = ""
 
+        # 分享相关
+        self._cfg: Dict[str, Any] = {}
+        self.share_txt = ""
+        self.share_search_enabled = True
+        self.cleanup_receive = False
+        self.security_code = ""
+        self._bw_cache: Optional[List[str]] = None
+        self._hits: Dict[str, Dict[str, Any]] = {}
+        self._api_search_cache: Dict[str, Any] = {"wd": "", "at": 0.0, "items": []}
+        self._recent_cleanup_names: set = set()
+
         if requests:
             self.session = requests.Session()
         self.s = self.sess = self.session
@@ -429,16 +759,59 @@ class Spider:
             or _env("MY115_COOKIE")
             or DEFAULT_COOKIE
         )
+        self._cfg = extend
         self.extend = json.dumps(extend, ensure_ascii=False)
 
+        self.share_txt = _resolve_share_txt_path(_to_text(extend.get("share_txt")))
+        self.share_search_enabled = _as_bool(extend.get("share_search"), True)
+        self.cleanup_receive = _as_bool(extend.get("cleanup_receive"), False)
+        data_cfg = extend.get("data") if isinstance(extend.get("data"), dict) else {}
+        self.security_code = (
+            _to_text(extend.get("security_code"))
+            or _to_text(data_cfg.get("securityCode"))
+            or _env("PAN115_SECURITY_CODE")
+        )
+
+    # ---------------- 基础接口 ----------------
     def homeContent(self, filter: Any = None) -> Dict[str, Any]:
-        return {"class": [{"type_id": "0", "type_name": "My115"}], "filters": {}}
+        classes: List[Dict[str, Any]] = [{"type_id": "0", "type_name": "我的115"}]
+        try:
+            store = self._share_store()
+            shares = store.get("shares") or []
+            if shares:
+                classes.append({
+                    "type_id": "share:0",
+                    "type_name": "115分享(%d)" % len(shares),
+                    "type_flag": "1",
+                })
+                for c in store.get("cats") or []:
+                    classes.append({
+                        "type_id": "share:c:%s" % c["name"],
+                        "type_name": "%s(%d)" % (c["name"], c["n"]),
+                        "type_flag": "1",
+                    })
+        except Exception:
+            pass
+        return {"class": classes, "filters": {}}
 
     def homeVideoContent(self) -> Dict[str, Any]:
         return {"list": []}
 
     def categoryContent(self, tid: Any, pg: Any = 1, filter: Any = None, extend: Any = None) -> Dict[str, Any]:
-        return self._115_category(_to_text(tid), pg)
+        t = _to_text(tid)
+        page = max(1, _safe_int(pg, 1))
+
+        # 115 分享列表 / 分类
+        if t.startswith("share"):
+            return self._share_list(t, page)
+
+        # 分享目录下钻（影视仓/takagen99 系 vod_tag=folder 点击后以 vod_id 作 t 重新请求）
+        if t.startswith("d:"):
+            t = t[2:]
+        if t.startswith("s115:") or t.startswith("sd115:"):
+            return self._share_list_dir(t)
+
+        return self._115_category(t, pg)
 
     def detailContent(self, ids: Any) -> Dict[str, Any]:
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
@@ -447,26 +820,15 @@ class Spider:
             one = one.strip()
             if not one:
                 continue
-            dec = _decode_local_id(one)
-            if not dec:
-                rows.append({"vod_id": one, "vod_name": "115资源"})
-                continue
-            if dec.get("kind") == "folder":
-                rows.append({
-                    "vod_id": one,
-                    "vod_name": dec.get("name") or "115资源",
-                    "vod_remarks": "目录",
-                    "vod_pic": FOLDER_PIC,
-                })
-            else:
-                rows.append({
-                    "vod_id": one,
-                    "vod_name": dec.get("name") or "115资源",
-                    "vod_pic": VIDEO_PIC,
-                    "vod_content": "文件名: %s" % (dec.get("name") or ""),
-                    "vod_play_from": PLAY_FROM,
-                    "vod_play_url": "正片$%s" % (dec.get("id") or ""),
-                })
+            try:
+                row = self._detail_one(one)
+            except Exception as e:
+                row = {
+                    "vod_id": one, "vod_name": "115资源", "vod_content": "详情异常: %s" % e,
+                    "vod_play_from": "", "vod_play_url": "",
+                }
+            if row:
+                rows.append(row)
         return {"list": rows}
 
     def searchContent(self, key: Any, quick: Any = False, pg: Any = "1") -> Dict[str, Any]:
@@ -501,12 +863,33 @@ class Spider:
             uniq.append(row)
 
         pagecount = max(1, (total + SEARCH_LIMIT - 1) // SEARCH_LIMIT) if total else page
+
+        # ---- 115 分享搜索（本地标题/分类/码匹配 + flag=1 分享内文件级 API 搜索） ----
+        share_items: List[Dict[str, Any]] = []
+        if self.share_search_enabled:
+            try:
+                share_items = self._search_shares_all(keyword)
+            except Exception as e:
+                if not msg:
+                    msg = "115分享搜索失败: %s" % e
+                share_items = []
+        share_total = len(share_items)
+        share_slice = share_items[(page - 1) * SHARE_PAGE_SIZE: page * SHARE_PAGE_SIZE]
+        if share_total:
+            share_pages = max(1, (share_total + SHARE_PAGE_SIZE - 1) // SHARE_PAGE_SIZE)
+            pagecount = max(pagecount, share_pages)
+
+        result_list = uniq + share_slice
+        final_total = (total or len(uniq)) + share_total
+        if not result_list and page > 1:
+            pagecount = max(1, pagecount)
+
         result = {
-            "list": uniq,
+            "list": result_list,
             "page": page,
             "pagecount": pagecount,
             "limit": SEARCH_LIMIT,
-            "total": total or len(uniq),
+            "total": final_total or len(result_list),
         }
         if msg:
             result["msg"] = msg
@@ -514,7 +897,45 @@ class Spider:
 
     def playerContent(self, flag: Any, ids: Any, vipFlags: Any = None) -> Dict[str, Any]:
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
-        pickcode = vid.split("$")[-1] if "$" in vid else vid
+        token = vid.split("$")[-1] if "$" in vid else vid
+        token = _to_text(token)
+
+        # 115 分享播放
+        if token.startswith("S115:"):
+            share_url, fid, fname, fsize = _decode_share_play_token(token)
+            code, pwd = _parse_share_link(share_url)
+            if not code or not fid:
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                        "header": {}, "msg": "115分享：播放参数无效"}
+            try:
+                return self._resolve_share(code, pwd, fid, fname, fsize)
+            except Exception as e:
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                        "header": {}, "msg": "115分享接口异常: %s" % e}
+
+        # 直接传入 115 分享链接：取分享内第一个视频
+        if token.lower().startswith(("http://", "https://")) and "/s/" in token and "115" in token:
+            code, pwd = _parse_share_link(token)
+            if code:
+                try:
+                    files, dead, reason = self._list_share_files_by_code(code, pwd)
+                    if dead or not files:
+                        return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                                "header": {}, "msg": "115分享：%s" % (reason or "未找到视频")}
+                    files = self._filter_playable(files)
+                    if not files:
+                        return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                                "header": {}, "msg": "115分享：未找到可播放视频"}
+                    return self._resolve_share(
+                        code, pwd, files[0]["fid"],
+                        files[0].get("name") or "", _safe_int(files[0].get("size"), 0),
+                    )
+                except Exception as e:
+                    return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                            "header": {}, "msg": "115分享接口异常: %s" % e}
+
+        # 我的115网盘（原有逻辑）
+        pickcode = token if "$" not in vid else vid.split("$")[-1]
         if pickcode.startswith("OWN$"):
             pickcode = pickcode[4:]
         if not pickcode:
@@ -722,3 +1143,942 @@ class Spider:
         if fmt:
             result["format"] = fmt
         return result
+
+    # ======================================================================
+    # 115 分享（移植自 115分享.js）
+    # ======================================================================
+    def _share_store(self) -> Dict[str, Any]:
+        if not self.share_txt:
+            self.share_txt = _resolve_share_txt_path()
+        return _load_share_txt(self.share_txt)
+
+    def _share_by_code(self, code: str) -> Optional[Dict[str, Any]]:
+        return (self._share_store().get("by_code") or {}).get(code)
+
+    def _share_or_placeholder(self, code: str, receive_code: str) -> Dict[str, Any]:
+        share = self._share_by_code(code)
+        if share:
+            return share
+        return {
+            "share_code": code, "receive_code": receive_code or "",
+            "title": code, "category": "115",
+            "share_url": _share_url_of(code, receive_code or ""),
+        }
+
+    def _share_headers(self, accept: str = "application/json;charset=UTF-8") -> Dict[str, str]:
+        h = {
+            "User-Agent": SHARE_UA,
+            "Referer": "https://115.com/",
+            "Accept": accept,
+        }
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        return h
+
+    def _block_words(self) -> List[str]:
+        if self._bw_cache is not None:
+            return self._bw_cache
+        words: List[str] = []
+
+        def add(v: Any) -> None:
+            s = _to_text(v).lower()
+            if s and s not in words:
+                words.append(s)
+
+        cfg = self._cfg.get("block_words") if isinstance(self._cfg, dict) else None
+        if isinstance(cfg, str):
+            if cfg and os.path.isfile(cfg):
+                try:
+                    with open(cfg, "r", encoding="utf-8-sig", errors="replace") as f:
+                        for line in f:
+                            add(line)
+                except Exception:
+                    pass
+            else:
+                for part in re.split(r"[,，\s]+", cfg):
+                    add(part)
+        elif isinstance(cfg, (list, tuple)):
+            for item in cfg:
+                add(item)
+
+        # 可选：YingBox data/stream_config.json 的屏蔽词（存在才读）
+        here = os.path.dirname(os.path.abspath(__file__))
+        for p in (os.path.join(here, "..", "data", "stream_config.json"),
+                  os.path.join(here, "stream_config.json")):
+            try:
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8-sig", errors="replace") as f:
+                        j = _safe_json(f.read(), {})
+                    for w in (j.get("subscriptionFilterKeywords") or []):
+                        add(w)
+                    break
+            except Exception:
+                continue
+
+        self._bw_cache = words
+        return words
+
+    def _block_hit(self, title: Any, words: Optional[List[str]] = None) -> bool:
+        ws = self._block_words() if words is None else words
+        if not ws:
+            return False
+        text = str(title or "").lower()
+        return any(w in text for w in ws)
+
+    # ---------------- 记忆命中元数据 ----------------
+    def _remember_hit(self, vid: str, meta: Dict[str, Any]) -> None:
+        now = time.time()
+        self._hits[vid] = dict(meta, exp=now + 600)
+        if len(self._hits) > 500:
+            for k in [k for k, v in self._hits.items() if v.get("exp", 0) <= now]:
+                self._hits.pop(k, None)
+
+    def _get_hit(self, vid: str) -> Dict[str, Any]:
+        h = self._hits.get(vid)
+        if not h:
+            return {}
+        if h.get("exp", 0) and h["exp"] <= time.time():
+            self._hits.pop(vid, None)
+            return {}
+        return h
+
+    # ---------------- HTTP ----------------
+    class _WafError(Exception):
+        pass
+
+    def _api_get(self, url: str, params: Optional[Dict[str, Any]] = None,
+                 timeout: float = SHARE_API_TIMEOUT, attempts: int = 2,
+                 accept: str = "application/json;charset=UTF-8") -> Dict[str, Any]:
+        if not requests or not self.session:
+            raise RuntimeError("requests 模块不可用")
+        last_err: Optional[Exception] = None
+        for attempt in range(max(1, attempts)):
+            try:
+                r = self.session.get(url, params=params, headers=self._share_headers(accept), timeout=timeout)
+                text = r.text or ""
+                # 115 WAF 对 share/* 突发请求会临时回 HTML 405 / HTML 页面，退避重试
+                if r.status_code == 405 or (r.status_code == 200 and text.lstrip().startswith("<")):
+                    raise self._WafError("WAF405")
+                if r.status_code < 200 or r.status_code >= 300:
+                    raise RuntimeError("HTTP %d" % r.status_code)
+                data = _safe_json(text, None)
+                if not isinstance(data, dict):
+                    raise RuntimeError("响应非 JSON")
+                return data
+            except Exception as e:
+                last_err = e
+                is_waf = isinstance(e, self._WafError) or "WAF405" in str(e)
+                if is_waf and attempt < attempts - 1:
+                    time.sleep(1.3)
+                    continue
+                raise
+        raise last_err or RuntimeError("请求失败")
+
+    def _share_snap_page(self, share: Dict[str, Any], cid: Any, offset: int = 0, limit: int = 100) -> List[Dict[str, Any]]:
+        params = {
+            "share_code": share.get("share_code") or "",
+            "receive_code": share.get("receive_code") or "",
+            "cid": _to_text(cid) or (share.get("share_code") or ""),
+            "limit": str(limit),
+            "asc": "0",
+            "offset": str(offset),
+            "format": "json",
+        }
+        j = self._api_get("https://webapi.115.com/share/snap", params=params, timeout=8, attempts=3)
+        if j.get("state") is False:
+            errno = _safe_int(j.get("errno"), 0)
+            if errno in (710006, 405004):
+                return []
+            raise RuntimeError(str(j.get("error") or j.get("msg") or j.get("message") or "115 分享列表获取失败"))
+        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+        if _safe_int(data.get("share_state"), 0) == 7:
+            info = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
+            raise RuntimeError(_to_text(info.get("forbid_reason")) or "115 分享链接已过期")
+        lst = data.get("list")
+        return lst if isinstance(lst, list) else []
+
+    # ---------------- 搜索：分享内文件级 ----------------
+    def _share_search_one(self, share: Dict[str, Any], wd: str) -> List[Dict[str, Any]]:
+        params = {
+            "share_code": share.get("share_code") or "",
+            "receive_code": share.get("receive_code") or "",
+            "search_value": wd,
+            "offset": "0",
+            "limit": str(SHARE_SEARCH_LIMIT),
+            "format": "json",
+        }
+        j = self._api_get("https://webapi.115.com/share/search", params=params, timeout=4.5, attempts=2)
+        if not j or j.get("state") is False:
+            raise RuntimeError(str((j or {}).get("error") or (j or {}).get("msg") or "share/search failed"))
+        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+        lst = data.get("list") if isinstance(data.get("list"), list) else []
+        words = self._block_words()
+        out: List[Dict[str, Any]] = []
+        for it in lst:
+            if not isinstance(it, dict):
+                continue
+            is_dir = _safe_int(it.get("fc"), 0) == 0
+            name = _strip_html(it.get("n") or it.get("ns") or "").strip()
+            if not name or self._block_hit(name, words):
+                continue
+            if is_dir:
+                cid = _to_text(it.get("cid"))
+                if not cid:
+                    continue
+                vid = "sd115:%s:%s:%s" % (share.get("share_code") or "", share.get("receive_code") or "", cid)
+                out.append({
+                    "kind": "sd", "share": share, "cid": cid, "name": name,
+                    "vod_id": vid, "vod_name": name,
+                    "vod_remarks": "文件夹 · 分享内",
+                    "type_name": share.get("category") or "115",
+                })
+            else:
+                fid = _to_text(it.get("fid"))
+                if not fid or not _is_share_video_name(name):
+                    continue
+                vid = "sf115:%s:%s:%s" % (share.get("share_code") or "", share.get("receive_code") or "", fid)
+                size = _safe_int(it.get("s"), 0)
+                out.append({
+                    "kind": "sf", "share": share, "fid": fid, "name": name, "size": size,
+                    "vod_id": vid, "vod_name": name,
+                    "vod_remarks": _fmt_size_opt(size) or (share.get("title") or "115"),
+                    "type_name": share.get("category") or "115",
+                })
+        return out
+
+    def _share_api_search_all(self, wd: str) -> List[Dict[str, Any]]:
+        store = self._share_store()
+        api_shares = store.get("api_shares") or []
+        if not self.cookie or not api_shares:
+            return []
+        deadline = time.time() + 8.0  # 给 TVBox 10s 搜索超时留余量
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for s in api_shares:
+            if time.time() > deadline:
+                break
+            try:
+                group = self._share_search_one(s, wd)
+            except Exception:
+                continue
+            for item in group:
+                vid = item.get("vod_id") or ""
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                self._remember_hit(vid, item)
+                out.append(item)
+        return out
+
+    def _search_shares_all(self, wd: str) -> List[Dict[str, Any]]:
+        q = _to_text(wd)
+        if not q:
+            return []
+        store = self._share_store()
+        shares = store.get("shares") or []
+        lq = q.lower()
+        local_hits: List[Dict[str, Any]] = []
+        for s in shares:
+            if (lq in (s.get("title") or "").lower()
+                    or lq in (s.get("category") or "").lower()
+                    or lq in (s.get("share_code") or "").lower()
+                    or (s.get("receive_code") and lq in s.get("receive_code").lower())):
+                local_hits.append(self._share_card(s))
+
+        api_items: List[Dict[str, Any]] = []
+        cache = self._api_search_cache
+        if cache.get("wd") == q and (time.time() - cache.get("at", 0)) < SHARE_API_CACHE_SECONDS:
+            api_items = cache.get("items") or []
+        else:
+            try:
+                api_items = self._share_api_search_all(q)
+            except Exception:
+                api_items = []
+            self._api_search_cache = {"wd": q, "at": time.time(), "items": api_items}
+
+        merged = list(local_hits)
+        seen = set(x.get("vod_id") for x in local_hits)
+        for it in api_items:
+            vid = it.get("vod_id") or ""
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            merged.append({
+                "vod_id": vid,
+                "vod_name": it.get("vod_name") or "",
+                "vod_pic": "",
+                "vod_remarks": it.get("vod_remarks") or "",
+                "type_name": it.get("type_name") or "",
+            })
+        return merged
+
+    # ---------------- 卡片 / 列表 ----------------
+    def _share_card(self, s: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "vod_id": "s115:%s" % (s.get("share_code") or ""),
+            "vod_name": s.get("title") or "",
+            "vod_pic": "",
+            "vod_remarks": s.get("category") or "115",
+            "type_name": s.get("category") or "",
+            # 影视仓/takagen99 系 App 点击后按 t=vod_id 下钻目录（与 web 行为一致）
+            "vod_tag": "folder",
+        }
+
+    def _share_list(self, tid: str, pg: int) -> Dict[str, Any]:
+        store = self._share_store()
+        shares = store.get("shares") or []
+        cat = ""
+        if tid.startswith("share:c:"):
+            cat = tid[len("share:c:"):]
+        elif tid not in ("share", "share:0", ""):
+            # 容错：直接传分类名
+            cat = tid.replace("share:", "", 1) if tid.startswith("share:") else tid
+
+        filtered = [s for s in shares if s.get("category") == cat] if cat else shares
+        total = len(filtered)
+        pagecount = max(1, (total + SHARE_PAGE_SIZE - 1) // SHARE_PAGE_SIZE)
+        slice_ = filtered[(pg - 1) * SHARE_PAGE_SIZE: pg * SHARE_PAGE_SIZE]
+        return {
+            "page": pg,
+            "pagecount": pagecount,
+            "limit": SHARE_PAGE_SIZE,
+            "total": total,
+            "list": [self._share_card(s) for s in slice_],
+        }
+
+    # ---------------- 目录：直接子级（列表下钻） ----------------
+    def _list_children_115(self, share: Dict[str, Any], cid: Any) -> List[Dict[str, Any]]:
+        words = self._block_words()
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        offset = 0
+        while len(out) < 500 and offset < 1000:
+            lst = self._share_snap_page(share, cid, offset, 100)
+            before = len(out)
+            for f in lst:
+                if not isinstance(f, dict):
+                    continue
+                name = _to_text(f.get("n"))
+                if not name or self._block_hit(name, words):
+                    continue
+                if _safe_int(f.get("fc"), 0) == 0:
+                    c = _to_text(f.get("cid"))
+                    if not c or ("d" + c) in seen:
+                        continue
+                    seen.add("d" + c)
+                    out.append({"kind": "sd", "cid": c, "name": name})
+                else:
+                    fid = _to_text(f.get("fid"))
+                    if not fid or ("f" + fid) in seen:
+                        continue
+                    seen.add("f" + fid)
+                    out.append({
+                        "kind": "sf" if _is_share_video_name(name) else "sn",
+                        "fid": fid, "name": name, "size": _safe_int(f.get("s"), 0),
+                    })
+                if len(out) >= 500:
+                    break
+            if len(lst) < 100 or len(out) == before:
+                break
+            offset += 100
+        return out
+
+    def _share_list_dir(self, tid: str) -> Dict[str, Any]:
+        raw = _to_text(tid)
+        share: Optional[Dict[str, Any]] = None
+        cid = ""
+        m = re.match(r"^sd115:([A-Za-z0-9_-]+):([^:]*):(\d+)$", raw)
+        if m:
+            code, rc, c = m.group(1), m.group(2), m.group(3)
+            share = self._share_or_placeholder(code, rc)
+            cid = c
+        else:
+            m = re.match(r"^s115:([A-Za-z0-9_-]+)$", raw)
+            if not m:
+                return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0}
+            share = self._share_by_code(m.group(1))
+            if not share:
+                return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0}
+            cid = share.get("share_code") or ""
+
+        try:
+            children = self._list_children_115(share, cid)
+            if not children and cid == (share.get("share_code") or ""):
+                # 根 cid 兜底为 0（对齐 pan115.js）
+                children = self._list_children_115(share, "0")
+            children.sort(key=lambda ch: (
+                {"sd": 0, "sf": 1, "sn": 2}.get(ch.get("kind"), 3),
+                _natural_key(ch.get("name")),
+            ))
+        except Exception as e:
+            return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0, "error": str(e), "msg": str(e)}
+
+        rc = share.get("receive_code") or ""
+        code = share.get("share_code") or ""
+        category = share.get("category") or "115"
+        rows: List[Dict[str, Any]] = []
+        for ch in children:
+            if ch["kind"] == "sd":
+                vid = "sd115:%s:%s:%s" % (code, rc, ch["cid"])
+                self._remember_hit(vid, {"name": ch["name"]})
+                rows.append({
+                    "vod_id": vid, "vod_name": ch["name"], "vod_pic": FOLDER_PIC,
+                    "vod_remarks": "文件夹", "type_name": category,
+                    "vod_content": "115 分享目录：%s" % ch["name"],
+                    "vod_tag": "folder",
+                })
+            elif ch["kind"] == "sf":
+                vid = "sf115:%s:%s:%s" % (code, rc, ch["fid"])
+                self._remember_hit(vid, {"name": ch["name"], "size": ch["size"]})
+                rows.append({
+                    "vod_id": vid, "vod_name": ch["name"], "vod_pic": VIDEO_PIC,
+                    "vod_remarks": _fmt_size_opt(ch["size"]) or "视频", "type_name": category,
+                    "vod_content": "115 分享文件：%s" % ch["name"],
+                })
+            else:
+                vid = "sn115:%s:%s:%s" % (code, rc, ch["fid"])
+                self._remember_hit(vid, {"name": ch["name"], "size": ch["size"]})
+                rows.append({
+                    "vod_id": vid, "vod_name": ch["name"], "vod_pic": FOLDER_PIC,
+                    "vod_remarks": _fmt_size_opt(ch["size"]) or "文件", "type_name": category,
+                    "vod_content": "非视频文件",
+                })
+        return {
+            "page": 1, "pagecount": 1,
+            "limit": max(1, len(rows)), "total": len(rows), "list": rows,
+        }
+
+    # ---------------- 列文件：递归找视频 ----------------
+    def _snap_list_files(self, share: Dict[str, Any], cid: Any,
+                         max_count: int = 200, max_depth: int = 3,
+                         recurse_all: bool = False, dir_label: str = "") -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        words = self._block_words()
+        seen_cid = set()
+
+        def walk(c: Any, depth: int, label: str) -> None:
+            if depth > max_depth or len(out) >= max_count or not c or str(c) in seen_cid:
+                return
+            seen_cid.add(str(c))
+            offset = 0
+            folders: List[tuple] = []
+            while len(out) < max_count and offset < 1000:
+                lst = self._share_snap_page(share, c, offset, 100)
+                if not lst:
+                    break
+                has_files = any(_safe_int(x.get("fc"), 0) == 1 for x in lst if isinstance(x, dict))
+                for f in lst:
+                    if not isinstance(f, dict):
+                        continue
+                    if _safe_int(f.get("fc"), 0) == 1 and f.get("fid"):
+                        name = _to_text(f.get("n")) or _to_text(f.get("fid"))
+                        if (not _is_share_video_name(name)
+                                or self._block_hit(name, words)
+                                or (label and self._block_hit(label, words))):
+                            continue
+                        out.append({
+                            "fid": _to_text(f.get("fid")),
+                            "name": name,
+                            "size": _safe_int(f.get("s"), 0),
+                            "dir": label or "",
+                        })
+                        if len(out) >= max_count:
+                            return
+                for folder in lst:
+                    if not isinstance(folder, dict):
+                        continue
+                    if _safe_int(folder.get("fc"), 0) == 0 and folder.get("cid"):
+                        if recurse_all or not has_files:
+                            folders.append((_to_text(folder.get("cid")), _to_text(folder.get("n"))))
+                if len(lst) < 100:
+                    break
+                offset += 100
+            for fcid, fname in folders:
+                next_label = ("%s/%s" % (label, fname))[:80] if label else fname
+                walk(fcid, depth + 1, next_label)
+                if len(out) >= max_count:
+                    return
+
+        walk(cid, 0, dir_label or "")
+        return out
+
+    def _list_share_files_by_code(self, share_code: str, receive_code: str) -> tuple:
+        share = self._share_or_placeholder(share_code, receive_code)
+        try:
+            files = self._snap_list_files(share, share.get("share_code") or share_code,
+                                          max_count=200, max_depth=3, recurse_all=True)
+            if not files:
+                files = self._snap_list_files(share, "0", max_count=200, max_depth=3, recurse_all=True)
+        except Exception as e:
+            return [], True, str(e)
+        return files, False, ""
+
+    def _filter_playable(self, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        words = self._block_words()
+        out = []
+        for f in files or []:
+            name = f.get("name") or ""
+            if not _is_share_video_name(name):
+                continue
+            if self._block_hit(name, words):
+                continue
+            if f.get("dir") and self._block_hit(f.get("dir"), words):
+                continue
+            out.append(f)
+        return out
+
+    def _build_episodes(self, share_url: str, files: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+        items = [{"f": f, "n": _pick_ep_no(f.get("name"))} for f in files]
+        all_have_no = len(items) > 1 and all(x["n"] is not None for x in items)
+        unique = all_have_no and len(set(x["n"] for x in items)) == len(items)
+        if unique:
+            items.sort(key=lambda x: x["n"])
+        else:
+            items.sort(key=lambda x: _natural_key(x["f"].get("name")))
+        result: List[Dict[str, str]] = []
+        for x in items[:SHARE_MAX_EPISODES]:
+            base = _to_text(x["f"].get("name")) or "第1集"
+            sz = _fmt_size_opt(x["f"].get("size"))
+            ep = ("%s %s" % (sz, base)) if sz else base
+            result.append({"ep": ep, "url": _share_play_token(
+                share_url, x["f"].get("fid") or "", x["f"].get("name") or "", x["f"].get("size") or 0
+            )})
+        return result
+
+    @staticmethod
+    def _join_lines(lines: List[Dict[str, Any]]) -> tuple:
+        froms: List[str] = []
+        urls: List[str] = []
+        seen = set()
+        for line in lines:
+            items = line.get("items") or []
+            if not items:
+                continue
+            name = ("115·%s" % line.get("label")) if line.get("label") else "115"
+            if name in seen:
+                i = 2
+                while ("%s%d" % (name, i)) in seen:
+                    i += 1
+                name = "%s%d" % (name, i)
+            seen.add(name)
+            froms.append("%s(%d集)" % (name, len(items)))
+            urls.append("#".join("%s$%s" % (it["ep"], it["url"]) for it in items))
+        return "$$$".join(froms), "$$$".join(urls)
+
+    @staticmethod
+    def _lines_from_files(files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_dir: Dict[str, List[Dict[str, Any]]] = {}
+        root: List[Dict[str, Any]] = []
+        for f in files:
+            d = _to_text(f.get("dir"))
+            if not d:
+                root.append(f)
+            else:
+                by_dir.setdefault(d, []).append(f)
+        lines: List[Dict[str, Any]] = []
+        if root:
+            lines.append({"label": "", "files": root})
+        for label, fs_ in by_dir.items():
+            lines.append({"label": label[:40], "files": fs_})
+        if len(lines) == 1:
+            lines[0]["label"] = ""
+        return lines
+
+    # ---------------- 详情 ----------------
+    @staticmethod
+    def _single_row(vod_id: str, name: str, remarks: str = "", type_name: str = "",
+                    content: str = "", from_: str = "", url: str = "") -> Dict[str, Any]:
+        return {
+            "vod_id": vod_id,
+            "vod_name": name,
+            "vod_pic": "",
+            "vod_remarks": remarks or "",
+            "type_name": type_name or "",
+            "vod_content": content or "",
+            "vod_play_from": from_ or "",
+            "vod_play_url": url or "",
+        }
+
+    def _detail_one(self, one: str) -> Optional[Dict[str, Any]]:
+        # ---- 我的115网盘 ----
+        if one.startswith("LOCAL###"):
+            dec = _decode_local_id(one)
+            if not dec:
+                return {"vod_id": one, "vod_name": "115资源"}
+            if dec.get("kind") == "folder":
+                return {
+                    "vod_id": one,
+                    "vod_name": dec.get("name") or "115资源",
+                    "vod_remarks": "目录",
+                    "vod_pic": FOLDER_PIC,
+                }
+            return {
+                "vod_id": one,
+                "vod_name": dec.get("name") or "115资源",
+                "vod_pic": VIDEO_PIC,
+                "vod_content": "文件名: %s" % (dec.get("name") or ""),
+                "vod_play_from": PLAY_FROM,
+                "vod_play_url": "正片$%s" % (dec.get("id") or ""),
+            }
+
+        # ---- 搜索/浏览命中：分享内单文件 ----
+        m = re.match(r"^sf115:([A-Za-z0-9_-]+):([^:]*):(\d+)$", one)
+        if m:
+            code, rc, fid = m.group(1), m.group(2), m.group(3)
+            share = self._share_or_placeholder(code, rc)
+            share_url = share.get("share_url") or _share_url_of(code, rc)
+            meta = self._get_hit(one)
+            name = _to_text(meta.get("name"))
+            size = _safe_int(meta.get("size"), 0)
+            if not name:
+                try:
+                    files = self._snap_list_files(share, share.get("share_code") or code,
+                                                  max_count=300, max_depth=3, recurse_all=True)
+                    hit = next((f for f in files if f.get("fid") == fid), None)
+                    if not hit:
+                        files = self._snap_list_files(share, "0", max_count=300, max_depth=3, recurse_all=True)
+                        hit = next((f for f in files if f.get("fid") == fid), None)
+                    if hit:
+                        name = hit.get("name") or ""
+                        size = _safe_int(hit.get("size"), 0)
+                except Exception:
+                    pass
+            if not name:
+                name = fid
+            ep = (("%s %s" % (_fmt_size_opt(size), name)).strip())
+            token = _share_play_token(share_url, fid, name, size)
+            return self._single_row(
+                one, name, _fmt_size_opt(size) or share.get("title") or "",
+                share.get("category") or "115",
+                "115 分享文件：%s" % name,
+                "115", "%s$%s" % (ep, token),
+            )
+
+        # ---- 搜索命中：分享内目录 ----
+        m = re.match(r"^sd115:([A-Za-z0-9_-]+):([^:]*):(\d+)$", one)
+        if m:
+            code, rc, cid = m.group(1), m.group(2), m.group(3)
+            share = self._share_or_placeholder(code, rc)
+            share_url = share.get("share_url") or _share_url_of(code, rc)
+            meta = self._get_hit(one)
+            folder_name = _to_text(meta.get("name")) or "分享目录"
+            files: List[Dict[str, Any]] = []
+            err = ""
+            try:
+                files = self._snap_list_files(share, cid, max_count=300, max_depth=3,
+                                              recurse_all=True, dir_label="")
+                files = self._filter_playable(files)
+            except Exception as e:
+                err = str(e)
+            if not files:
+                return self._single_row(
+                    one, folder_name, share.get("category") or "", share.get("category") or "115",
+                    "115 分享目录%s" % (("读取失败：%s" % err) if err else "：未找到可播放视频"),
+                )
+            from_, url = self._join_lines([{"label": "", "items": self._build_episodes(share_url, files)}])
+            if not url:
+                return self._single_row(one, folder_name, "", "", "无可播放视频")
+            total_size = sum(_safe_int(f.get("size"), 0) for f in files)
+            return self._single_row(
+                one, folder_name, "%d集 · %s" % (len(files), _format_size(total_size)),
+                share.get("category") or "115",
+                "115 分享目录：%s" % folder_name, from_, url,
+            )
+
+        # ---- 非视频文件 ----
+        m = re.match(r"^sn115:([A-Za-z0-9_-]+):([^:]*):(\d+)$", one)
+        if m:
+            code, rc, fid = m.group(1), m.group(2), m.group(3)
+            share = self._share_by_code(code)
+            meta = self._get_hit(one)
+            name = _to_text(meta.get("name")) or fid
+            size = _safe_int(meta.get("size"), 0)
+            return self._single_row(
+                one, name, _fmt_size_opt(size) or "非视频",
+                (share or {}).get("category") or "115",
+                "115 分享非视频文件：%s" % name,
+            )
+
+        # ---- 分享卡（首页/分类/标题搜索） ----
+        m = re.match(r"^s115:([A-Za-z0-9_-]+)$", one)
+        if not m:
+            return {"vod_id": one, "vod_name": "115资源"}
+        code = m.group(1)
+        share = self._share_by_code(code)
+        if not share:
+            return {"vod_id": one, "vod_name": "115资源", "vod_content": "未找到该 115 分享"}
+
+        share_url = share.get("share_url") or _share_url_of(code, share.get("receive_code") or "")
+        files, dead, reason = self._list_share_files_by_code(code, share.get("receive_code") or "")
+        if dead or not files:
+            return self._single_row(
+                one, share.get("title") or code, share.get("category") or "",
+                share.get("category") or "",
+                "115 分享不可用%s" % (("（%s）" % reason) if reason else ""),
+            )
+
+        files = self._filter_playable(files)
+        if not files:
+            return self._single_row(
+                one, share.get("title") or code, share.get("category") or "",
+                share.get("category") or "",
+                "115 分享：未找到可播放视频",
+            )
+
+        lines = [
+            {"label": l.get("label") or "", "items": self._build_episodes(share_url, l.get("files") or [])}
+            for l in self._lines_from_files(files)
+        ]
+        from_, url = self._join_lines(lines)
+        if not url:
+            return {"vod_id": one, "vod_name": share.get("title") or code}
+        total_size = sum(_safe_int(f.get("size"), 0) for f in files)
+        ep_count = sum(len(l.get("items") or []) for l in lines)
+        return self._single_row(
+            one, share.get("title") or code,
+            "%d集 · %s · %s" % (ep_count, _format_size(total_size), share.get("category") or "115"),
+            share.get("category") or "115",
+            "115 分享：%s（%s）" % (share.get("title") or code, code),
+            from_, url,
+        )
+
+    # ---------------- 播放：分享直链 ----------------
+    def _resolve_share(self, share_code: str, receive_code: str, file_id: str,
+                       fallback_name: str = "", fallback_size: int = 0) -> Dict[str, Any]:
+        self._require()
+
+        body = _build_downurl_body({
+            "share_code": share_code,
+            "receive_code": receive_code or "",
+            "file_id": file_id,
+        })
+        url = "https://pro.api.115.com/app/share/downurl"
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Length": str(len(body)),
+            "Cookie": self.cookie,
+            "User-Agent": SHARE_UA,
+            "Accept": "application/json",
+            "Referer": "https://115.com/",
+            "Origin": "https://115.com",
+        }
+        r = self.session.post(url, data=body, headers=headers, timeout=20)
+        j = _safe_json(r.text, None)
+        if not isinstance(j, dict):
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": "115 分享直链响应异常"}
+
+        if j.get("state") is False:
+            msg = _to_text(j.get("msg") or j.get("error") or "")
+            if "登录" in msg or "登陆" in msg:
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                        "header": {}, "msg": "115 Cookie 已失效，请重新登录 115.com 后复制完整 Cookie"}
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": "115 分享直链获取失败: %s" % (msg or j.get("errno") or "未知错误")}
+
+        inner: Any = {}
+        data = j.get("data")
+        try:
+            if isinstance(data, str) and data:
+                inner = json.loads(_decrypt_payload(data))
+            elif isinstance(data, dict):
+                inner = _decode_downurl_response(j) or data
+            elif data is None:
+                inner = _decode_downurl_response(j) or {}
+            else:
+                inner = _decode_downurl_response(j) or {}
+        except Exception as e:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": "115 分享直链解密失败: %s" % e}
+
+        real_url = ""
+        name = ""
+        size = 0
+        if isinstance(inner, dict):
+            u = inner.get("url")
+            if isinstance(u, str):
+                real_url = u
+            elif isinstance(u, dict):
+                real_url = _to_text(u.get("url") or u.get("url_str"))
+            name = _to_text(inner.get("fn") or inner.get("file_name") or inner.get("name"))
+            size = _safe_int(inner.get("fs") or inner.get("file_size") or inner.get("size"), 0)
+            if not real_url:
+                # 兼容按 file_id 为 key 的返回：{ "<fid>": { "url": {...}, ... } }
+                for v in inner.values():
+                    if not isinstance(v, dict):
+                        continue
+                    uu = v.get("url")
+                    if isinstance(uu, str) and uu:
+                        real_url = uu
+                    elif isinstance(uu, dict) and uu.get("url"):
+                        real_url = _to_text(uu.get("url"))
+                    if real_url:
+                        name = name or _to_text(v.get("fn") or v.get("file_name") or v.get("name"))
+                        size = size or _safe_int(v.get("fs") or v.get("file_size") or v.get("size"), 0)
+                        break
+            if not real_url:
+                real_url = _find_url_deep(inner)
+        elif isinstance(inner, list):
+            real_url = _find_url_deep(inner)
+
+        if not real_url:
+            msg = _find_msg_deep(inner) if isinstance(inner, (dict, list)) else ""
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": {}, "msg": "115 限制: %s" % (msg or "未发现下载链接")}
+
+        new_cookie = ""
+        try:
+            raw_headers = getattr(getattr(r, "raw", None), "headers", None)
+            if raw_headers is not None and hasattr(raw_headers, "getlist"):
+                new_cookie = _set_cookie_text(raw_headers.getlist("Set-Cookie"))
+        except Exception:
+            new_cookie = ""
+        if not new_cookie:
+            new_cookie = _set_cookie_text(r.headers.get("Set-Cookie"))
+        final_cookie = "; ".join(c for c in (self.cookie, new_cookie) if c)
+
+        lower = real_url.lower().split("?")[0]
+        fmt = ""
+        if lower.endswith(".m3u8"):
+            fmt = "application/x-mpegURL"
+        elif lower.endswith(".mp4"):
+            fmt = "video/mp4"
+        elif lower.endswith(".flv"):
+            fmt = "video/x-flv"
+
+        result: Dict[str, Any] = {
+            "parse": 0,
+            "jx": 0,
+            "playUrl": "",
+            "url": real_url,
+            "header": {
+                "User-Agent": BROWSER_UA,
+                "Cookie": final_cookie,
+                "Referer": "https://115.com/",
+            },
+        }
+        if fmt:
+            result["format"] = fmt
+
+        # 取链响应未回传文件名/大小时，用播放参数里带的原始文件信息兜底（清理「最近接收」要用）
+        if not name:
+            name = _to_text(fallback_name)
+        if not size:
+            size = _safe_int(fallback_size, 0)
+
+        # 可选：清理分享取链在「最近接收」里留下的副本（默认关闭，见文件头说明）
+        # 放后台线程执行，避免删除/清空请求拖慢播放起播；清理失败不影响播放
+        if self.cleanup_receive and name:
+            try:
+                import threading
+                threading.Thread(
+                    target=self._cleanup_share_receive_safe,
+                    args=(name, size), daemon=True,
+                ).start()
+            except Exception:
+                try:
+                    self._cleanup_share_receive(name, size)
+                except Exception:
+                    pass
+        return result
+
+    def _cleanup_share_receive_safe(self, name: str, size: int) -> None:
+        try:
+            self._cleanup_share_receive(name, size)
+        except Exception:
+            pass
+
+    # ---------------- 可选清理：最近接收副本（移植自 pan115.js，默认不启用） ----------------
+    def _cleanup_share_receive(self, name: str, size: int) -> None:
+        key = _to_text(name)
+        cookie = _to_text(self.cookie)
+        if not key or not cookie or not requests:
+            return
+        security_code = _to_text(self.security_code)
+        recent_names = self._recent_cleanup_names
+        recent_names.add(key)
+        expect_size = _safe_int(size, 0)
+        sess = requests.Session()
+        headers = {
+            "Cookie": cookie, "User-Agent": SHARE_UA,
+            "Referer": "https://115.com/", "Accept": "application/json",
+        }
+        recent_cid = "2953105907515238801"
+        try:
+            matched = None
+            for _ in range(4):
+                try:
+                    r = sess.get(
+                        "https://webapi.115.com/files/search",
+                        params={"search_value": key, "search_type": 0, "format": "json", "offset": 0, "limit": 20},
+                        headers=headers, timeout=15,
+                    )
+                    hits = _safe_json(r.text, {}).get("data") or []
+                    cands = [
+                        h for h in hits
+                        if _to_text(h.get("n")) == key
+                        and (not expect_size or _safe_int(h.get("s"), 0) == expect_size)
+                    ]
+                    if cands:
+                        # 优先删「最近接收」目录里的那份，降低误删自己同名的已有文件概率
+                        matched = next(
+                            (h for h in cands if _to_text(h.get("cid")) == recent_cid), cands[0]
+                        )
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.8)
+            if not matched:
+                return
+
+            # 移入回收站（pid 优先用命中项 cid）
+            try:
+                data = {
+                    "pid": str(matched.get("cid") or recent_cid),
+                    "ignore_warn": "1",
+                    "fid[0]": str(matched.get("fid") or ""),
+                }
+                sess.post(
+                    "https://webapi.115.com/rb/delete", data=data,
+                    headers={
+                        "Cookie": cookie, "User-Agent": SHARE_UA,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Referer": "https://web.115.com/",
+                    },
+                    timeout=15,
+                )
+            except Exception:
+                return
+
+            if not security_code:
+                return
+            try:
+                time.sleep(0.4)
+                rb = _safe_json(sess.get(
+                    "https://webapi.115.com/rb",
+                    params={"format": "json", "offset": 0, "limit": 50},
+                    headers={"Cookie": cookie, "User-Agent": SHARE_UA, "Referer": "https://web.115.com/"},
+                    timeout=15,
+                ).text, {})
+                items = rb.get("data") if isinstance(rb.get("data"), list) else []
+                foreign = [it for it in items if _to_text(it.get("file_name")) not in recent_names]
+                if foreign:
+                    return
+                cleaned = _safe_json(sess.post(
+                    "https://webapi.115.com/rb/clean", data={"password": security_code},
+                    headers={
+                        "Cookie": cookie, "User-Agent": SHARE_UA,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Referer": "https://web.115.com/",
+                    },
+                    timeout=15,
+                ).text, {})
+                if cleaned.get("state") is True:
+                    recent_names.clear()
+            except Exception:
+                return
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
