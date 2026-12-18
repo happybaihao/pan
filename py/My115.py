@@ -310,6 +310,17 @@ def _pick_ep_no(file_name: Any) -> Optional[int]:
     return None
 
 
+def _sort_episode_files(files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items = [{"f": f, "n": _pick_ep_no(f.get("name"))} for f in (files or [])]
+    all_have_no = len(items) > 1 and all(x["n"] is not None for x in items)
+    unique = all_have_no and len(set(x["n"] for x in items)) == len(items)
+    if unique:
+        items.sort(key=lambda x: x["n"])
+    else:
+        items.sort(key=lambda x: _natural_key(x["f"].get("name")))
+    return [x["f"] for x in items]
+
+
 # ---------------------------------------------------------------------------
 # ====  以下加解密部分，与原版完全一致，一字未改  ====
 # ---------------------------------------------------------------------------
@@ -753,8 +764,11 @@ def _map_item(item):
             "ratio": 1.33,
         }
     id_ = _item_pickcode(item)
+    # kind 附带父目录 cid（file:<cid>），详情页据此列出同目录剧集（不依赖内存命中缓存）
+    parent_cid = _to_text(item.get("cid"))
+    kind = ("file:" + parent_cid) if parent_cid else "file"
     return {
-        "vod_id": _encode_local_id(name, id_, "file"),
+        "vod_id": _encode_local_id(name, id_, kind),
         "vod_name": name,
         "vod_pic": VIDEO_PIC,
         "vod_remarks": _format_size(item.get("s") or item.get("size")),
@@ -780,6 +794,7 @@ class Spider:
         self.security_code = ""
         self._bw_cache: Optional[List[str]] = None
         self._hits: Dict[str, Dict[str, Any]] = {}
+        self._dir_cache: Dict[str, Any] = {}
         self._api_search_cache: Dict[str, Any] = {"wd": "", "at": 0.0, "items": []}
         self._recent_cleanup_names: set = set()
 
@@ -893,7 +908,13 @@ class Spider:
             for it in data.get("list") or []:
                 try:
                     if _is_video(it):
-                        out.append(_map_item(it))
+                        row = _map_item(it)
+                        self._remember_hit(row["vod_id"], {
+                            "name": _item_name(it),
+                            "size": _safe_int(it.get("s") or it.get("size"), 0),
+                            "parent_cid": _to_text(it.get("cid")) or "0",
+                        })
+                        out.append(row)
                 except Exception as e:
                     msg = "条目解析失败: %s" % e
         except Exception as e:
@@ -1117,6 +1138,15 @@ class Spider:
             if vid in seen:
                 continue
             seen.add(vid)
+            try:
+                if not _is_folder(item):
+                    self._remember_hit(vid, {
+                        "name": _item_name(item),
+                        "size": _safe_int(item.get("s") or item.get("size"), 0),
+                        "parent_cid": _to_text(item.get("cid")) or cid,
+                    })
+            except Exception:
+                pass
             out.append(row)
 
         pagecount = (count + PAGE_SIZE - 1) // PAGE_SIZE if count > 0 else page
@@ -1386,6 +1416,7 @@ class Spider:
                 size = _safe_int(it.get("s"), 0)
                 out.append({
                     "kind": "sf", "share": share, "fid": fid, "name": name, "size": size,
+                    "parent_cid": _to_text(it.get("cid")),
                     "vod_id": vid, "vod_name": name,
                     "vod_remarks": _fmt_size_opt(size) or (share.get("title") or "115"),
                     "type_name": share.get("category") or "115",
@@ -1494,6 +1525,20 @@ class Spider:
 
     # ---------------- 目录：直接子级（列表下钻） ----------------
     def _list_children_115(self, share: Dict[str, Any], cid: Any) -> List[Dict[str, Any]]:
+        """带短缓存的直接子级列表：列表页刚拉过，详情页取同目录剧集时可直接复用"""
+        key = "%s|%s|%s" % (share.get("share_code") or "", share.get("receive_code") or "", _to_text(cid))
+        now = time.time()
+        ent = self._dir_cache.get(key)
+        if ent and (now - ent[0]) < 180:
+            return [dict(x) for x in ent[1]]
+        children = self._list_children_115_raw(share, cid)
+        if children:
+            if len(self._dir_cache) > 80:
+                self._dir_cache.clear()
+            self._dir_cache[key] = (now, [dict(x) for x in children])
+        return children
+
+    def _list_children_115_raw(self, share: Dict[str, Any], cid: Any) -> List[Dict[str, Any]]:
         words = self._block_words()
         out: List[Dict[str, Any]] = []
         seen = set()
@@ -1547,11 +1592,13 @@ class Spider:
                 return {"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0}
             cid = share.get("share_code") or ""
 
+        effective_cid = _to_text(cid)
         try:
             children = self._list_children_115(share, cid)
             if not children and cid == (share.get("share_code") or ""):
                 # 根 cid 兜底为 0（对齐 pan115.js）
                 children = self._list_children_115(share, "0")
+                effective_cid = "0"
             children.sort(key=lambda ch: (
                 {"sd": 0, "sf": 1, "sn": 2}.get(ch.get("kind"), 3),
                 _natural_key(ch.get("name")),
@@ -1575,7 +1622,8 @@ class Spider:
                 })
             elif ch["kind"] == "sf":
                 vid = "sf115:%s:%s:%s" % (code, rc, ch["fid"])
-                self._remember_hit(vid, {"name": ch["name"], "size": ch["size"]})
+                self._remember_hit(vid, {"name": ch["name"], "size": ch["size"],
+                                         "parent_cid": effective_cid})
                 rows.append({
                     "vod_id": vid, "vod_name": ch["name"], "vod_pic": VIDEO_PIC,
                     "vod_remarks": _fmt_size_opt(ch["size"]) or "视频", "type_name": category,
@@ -1659,6 +1707,99 @@ class Spider:
             return [], True, str(e)
         return files, False, ""
 
+    # ---------------- 同目录剧集（播放页显示全集） ----------------
+    def _share_sibling_files(self, share: Dict[str, Any], fid: str,
+                             parent_cid: str = "") -> List[Dict[str, Any]]:
+        """找分享内与 fid 同目录的视频文件（优先用已知父目录，其次浅层遍历定位）"""
+        out: List[Dict[str, Any]] = []
+        if parent_cid:
+            try:
+                children = self._list_children_115(share, parent_cid)
+                out = [{"fid": c["fid"], "name": c["name"], "size": c.get("size") or 0}
+                       for c in children if c.get("kind") == "sf" and c.get("fid")]
+            except Exception:
+                out = []
+        if out and any(_to_text(f.get("fid")) == fid for f in out):
+            return out
+        found = self._discover_share_file_context(share, fid)
+        return found or out
+
+    def _discover_share_file_context(self, share: Dict[str, Any], fid: str,
+                                     max_depth: int = 4,
+                                     max_folders: int = 40) -> List[Dict[str, Any]]:
+        """从分享根目录逐层查找包含 fid 的文件夹，返回该目录下的视频文件"""
+        code = _to_text(share.get("share_code"))
+        roots: List[str] = []
+        if code:
+            roots.append(code)
+        if "0" not in roots:
+            roots.append("0")
+        queue = [(r, 0) for r in roots]
+        seen = set()
+        scanned = 0
+        while queue and scanned < max_folders:
+            cid, depth = queue.pop(0)
+            ck = _to_text(cid)
+            if not ck or ck in seen:
+                continue
+            seen.add(ck)
+            scanned += 1
+            try:
+                children = self._list_children_115(share, ck)
+            except Exception:
+                continue
+            videos = [{"fid": c["fid"], "name": c["name"], "size": c.get("size") or 0}
+                      for c in children if c.get("kind") == "sf" and c.get("fid")]
+            if any(_to_text(v.get("fid")) == fid for v in videos):
+                return videos
+            if depth < max_depth:
+                for c in children:
+                    if c.get("kind") == "sd" and c.get("cid"):
+                        queue.append((c["cid"], depth + 1))
+        return []
+
+    def _personal_folder_videos(self, cid: Any) -> List[Dict[str, Any]]:
+        """列个人盘某目录下的视频文件（用于播放页展示同目录全集）"""
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        page = 1
+        while len(out) < SHARE_MAX_EPISODES and page <= 6:
+            try:
+                data = self._list_dir(_to_text(cid) or "0", page)
+            except Exception:
+                break
+            lst = data.get("list") or []
+            for it in lst:
+                try:
+                    if _is_folder(it) or not _is_video(it):
+                        continue
+                    pc = _item_pickcode(it)
+                    if not pc or pc in seen:
+                        continue
+                    name = _item_name(it)
+                    if self._block_hit(name):
+                        continue
+                    seen.add(pc)
+                    out.append({
+                        "fid": _to_text(it.get("fid")), "name": name,
+                        "size": _safe_int(it.get("s") or it.get("size"), 0), "pc": pc,
+                    })
+                except Exception:
+                    continue
+            if len(lst) < PAGE_SIZE:
+                break
+            page += 1
+        return out
+
+    def _build_personal_episodes(self, files: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+        result: List[Dict[str, str]] = []
+        for f in _sort_episode_files(files)[:SHARE_MAX_EPISODES]:
+            base = _to_text(f.get("name")) or "第1集"
+            sz = _fmt_size_opt(f.get("size"))
+            ep = ("%s %s" % (sz, base)) if sz else base
+            result.append({"ep": ep, "url": _to_text(f.get("pc"))})
+        return result
+
     def _filter_playable(self, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         words = self._block_words()
         out = []
@@ -1674,20 +1815,13 @@ class Spider:
         return out
 
     def _build_episodes(self, share_url: str, files: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        items = [{"f": f, "n": _pick_ep_no(f.get("name"))} for f in files]
-        all_have_no = len(items) > 1 and all(x["n"] is not None for x in items)
-        unique = all_have_no and len(set(x["n"] for x in items)) == len(items)
-        if unique:
-            items.sort(key=lambda x: x["n"])
-        else:
-            items.sort(key=lambda x: _natural_key(x["f"].get("name")))
         result: List[Dict[str, str]] = []
-        for x in items[:SHARE_MAX_EPISODES]:
-            base = _to_text(x["f"].get("name")) or "第1集"
-            sz = _fmt_size_opt(x["f"].get("size"))
+        for f in _sort_episode_files(files)[:SHARE_MAX_EPISODES]:
+            base = _to_text(f.get("name")) or "第1集"
+            sz = _fmt_size_opt(f.get("size"))
             ep = ("%s %s" % (sz, base)) if sz else base
             result.append({"ep": ep, "url": _share_play_token(
-                share_url, x["f"].get("fid") or "", x["f"].get("name") or "", x["f"].get("size") or 0
+                share_url, f.get("fid") or "", f.get("name") or "", f.get("size") or 0
             )})
         return result
 
@@ -1758,13 +1892,39 @@ class Spider:
                     "vod_remarks": "目录",
                     "vod_pic": FOLDER_PIC,
                 }
+            pickcode = dec.get("id") or ""
+            name = dec.get("name") or "115资源"
+            meta = self._get_hit(one)
+            size = _safe_int(meta.get("size"), 0)
+            kind = _to_text(dec.get("kind"))
+            parent_cid = kind.split(":", 1)[1] if kind.startswith("file:") else ""
+            if not parent_cid:
+                parent_cid = _to_text(meta.get("parent_cid"))
+            # 同目录剧集：从文件夹列播放页直接给出该文件夹下全部视频
+            files: List[Dict[str, Any]] = []
+            if parent_cid and pickcode:
+                try:
+                    files = self._personal_folder_videos(parent_cid)
+                except Exception:
+                    files = []
+            if pickcode and files and not any(f.get("pc") == pickcode for f in files):
+                files.append({"fid": "", "name": name, "size": size, "pc": pickcode})
+            if pickcode and len(files) > 1:
+                items = self._build_personal_episodes(files)
+                url = "#".join("%s$%s" % (it["ep"], it["url"]) for it in items)
+                total_size = sum(_safe_int(f.get("size"), 0) for f in files)
+                return self._single_row(
+                    one, name, "%d集 · %s" % (len(items), _format_size(total_size)),
+                    "我的115", "115 网盘剧集：%s（同目录 %d 集）" % (name, len(items)),
+                    PLAY_FROM, url,
+                )
             return {
                 "vod_id": one,
-                "vod_name": dec.get("name") or "115资源",
+                "vod_name": name,
                 "vod_pic": VIDEO_PIC,
-                "vod_content": "文件名: %s" % (dec.get("name") or ""),
+                "vod_content": "文件名: %s" % name,
                 "vod_play_from": PLAY_FROM,
-                "vod_play_url": "正片$%s" % (dec.get("id") or ""),
+                "vod_play_url": "正片$%s" % pickcode,
             }
 
         # ---- 搜索/浏览命中：分享内单文件 ----
@@ -1776,21 +1936,50 @@ class Spider:
             meta = self._get_hit(one)
             name = _to_text(meta.get("name"))
             size = _safe_int(meta.get("size"), 0)
+            parent_cid = _to_text(meta.get("parent_cid"))
+
+            # 同目录剧集：找齐所在文件夹的视频，播放页显示全集
+            siblings: List[Dict[str, Any]] = []
+            try:
+                siblings = self._share_sibling_files(share, fid, parent_cid)
+            except Exception:
+                siblings = []
+            hit = next((f for f in siblings if _to_text(f.get("fid")) == fid), None)
+            if hit:
+                name = name or _to_text(hit.get("name"))
+                size = size or _safe_int(hit.get("size"), 0)
+
             if not name:
                 try:
                     files = self._snap_list_files(share, share.get("share_code") or code,
                                                   max_count=300, max_depth=3, recurse_all=True)
-                    hit = next((f for f in files if f.get("fid") == fid), None)
-                    if not hit:
+                    hit2 = next((f for f in files if _to_text(f.get("fid")) == fid), None)
+                    if not hit2:
                         files = self._snap_list_files(share, "0", max_count=300, max_depth=3, recurse_all=True)
-                        hit = next((f for f in files if f.get("fid") == fid), None)
-                    if hit:
-                        name = hit.get("name") or ""
-                        size = _safe_int(hit.get("size"), 0)
+                        hit2 = next((f for f in files if _to_text(f.get("fid")) == fid), None)
+                    if hit2:
+                        name = hit2.get("name") or ""
+                        size = _safe_int(hit2.get("size"), 0)
                 except Exception:
                     pass
             if not name:
                 name = fid
+
+            if len(siblings) > 1:
+                files = self._filter_playable(siblings)
+                if not any(_to_text(f.get("fid")) == fid for f in files):
+                    files.append({"fid": fid, "name": name, "size": size})
+                if len(files) > 1:
+                    items = self._build_episodes(share_url, files)
+                    from_, url = self._join_lines([{"label": "", "items": items}])
+                    total_size = sum(_safe_int(f.get("size"), 0) for f in files)
+                    return self._single_row(
+                        one, name, "%d集 · %s" % (len(items), _format_size(total_size)),
+                        share.get("category") or "115",
+                        "115 分享剧集：%s（同目录共 %d 集）" % (name, len(items)),
+                        "115", url,
+                    )
+
             ep = (("%s %s" % (_fmt_size_opt(size), name)).strip())
             token = _share_play_token(share_url, fid, name, size)
             return self._single_row(
@@ -1821,7 +2010,12 @@ class Spider:
                     one, folder_name, share.get("category") or "", share.get("category") or "115",
                     "115 分享目录%s" % (("读取失败：%s" % err) if err else "：未找到可播放视频"),
                 )
-            from_, url = self._join_lines([{"label": "", "items": self._build_episodes(share_url, files)}])
+            lines = [
+                {"label": l.get("label") or "",
+                 "items": self._build_episodes(share_url, l.get("files") or [])}
+                for l in self._lines_from_files(files)
+            ]
+            from_, url = self._join_lines(lines)
             if not url:
                 return self._single_row(one, folder_name, "", "", "无可播放视频")
             total_size = sum(_safe_int(f.get("size"), 0) for f in files)
