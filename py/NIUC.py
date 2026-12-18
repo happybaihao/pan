@@ -4513,6 +4513,8 @@ class PanPikpakSpider:
         self.access_token = ""
         self.refresh_token = ""
         self.token_exp = 0.0
+        self._last_refresh_err = ""
+        self._api_caps = {}
         self.offline_enable = True
         self.offline_wait = 14
         self.offline_quota_guard = True
@@ -4574,8 +4576,13 @@ class PanPikpakSpider:
                                    "pikpak_username", "pikpakUsername"))
         self.offline_pass = _text(("pikpak_pass", "pikpakPass",
                                    "pikpak_password", "pikpakPassword"))
-        self.raw_token = _text(("pikpak_refresh_token", "pikpakRefreshToken",
-                                "pikpak_access_token", "pikpakAccessToken",
+        # refresh_token 和 access_token 分开存：
+        # refresh_token 拿去 /v1/auth/token 换票，access_token 才直接当 Bearer 用。
+        # （旧版把两者混在 raw_token 里，填 refresh_token 会被当成 access_token
+        #   直接发出去，必然 401/被踢；同时填了 user/pass 时 token 还会被忽略。）
+        self.refresh_token = _text(("pikpak_refresh_token",
+                                    "pikpakRefreshToken"))
+        self.raw_token = _text(("pikpak_access_token", "pikpakAccessToken",
                                 "pikpak_token", "pikpakToken"))
         self.offline_enable = _flag(("pikpak_offline", "pikpakOffline",
                                      "enableOfflinePikpak"), True)
@@ -4589,9 +4596,58 @@ class PanPikpakSpider:
                 self.offline_cache_dir = d
         except Exception:
             pass
+        # 可选：refresh_token 是绑设备的。如果 token 来自官方 App/别的客户端，
+        # 把那边的 device_id 一起填到 pikpak_device_id，而不是用默认值碰运气。
+        dev = _text(("pikpak_device_id", "pikpakDeviceId"))
+        if dev and dev != self.device:
+            self.device = dev
+            self._ua = ""
         if not self._ua:
             self._ua = self._build_ua()
+        # refresh_token 每次换票都会轮换：新 token 落盘，重启后自动接上
+        self._rt_base = self.refresh_token
+        self._load_rt_cache()
         return None
+
+    # ---------- refresh_token 轮换缓存 ----------
+    def _rt_cache_path(self):
+        d = str(self.offline_cache_dir or "").strip()
+        if not d:
+            return ""
+        return os.path.join(d, "pikpak_rt.json")
+
+    def _load_rt_cache(self):
+        """ext 里那份 refresh_token 用一次就会被服务端轮换掉（旧的失效）。
+        轮换后的新 token 写进缓存文件，下次启动自动续上；
+        如果用户换了 ext 里的 token（base 不一致），自动忽略旧缓存。"""
+        try:
+            p = self._rt_cache_path()
+            if not p or not os.path.exists(p):
+                return
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f) or {}
+            base = hashlib.md5((self._rt_base or "").encode()).hexdigest()
+            rt = str(d.get("rt") or "").strip()
+            if rt and d.get("base") == base:
+                self.refresh_token = rt
+        except Exception:
+            pass
+
+    def _save_rt_cache(self):
+        try:
+            p = self._rt_cache_path()
+            if not p or not self.refresh_token:
+                return
+            parent = os.path.dirname(p)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            base = hashlib.md5((self._rt_base or "").encode()).hexdigest()
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"base": base, "rt": self.refresh_token}, f)
+            os.replace(tmp, p)
+        except Exception:
+            pass
 
     # ---------- 分享链接解析 ----------
     @staticmethod
@@ -5041,19 +5097,22 @@ class PanPikpakSpider:
         """配了账号或 token 才算开启离线线路。"""
         if not self.offline_enable:
             return False
-        return bool(self.raw_token or (self.offline_user and self.offline_pass))
+        return bool(self.refresh_token or self.raw_token
+                    or (self.offline_user and self.offline_pass))
 
     @staticmethod
     def _magnet_hash(magnet):
         m = re.search(r"btih:([A-Za-z0-9]+)", str(magnet or ""), re.I)
         return (m.group(1) if m else "").lower()
 
-    def _api_req(self, url, method="GET", body=None, token=""):
+    def _api_req(self, url, method="GET", body=None, token="", captcha=""):
         headers = {"User-Agent": self._ua, "X-Client-ID": PK_CLIENT_ID,
                    "X-Device-ID": self.device,
                    "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
+        if captcha:
+            headers["X-Captcha-Token"] = captcha
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method=method)
         try:
@@ -5116,11 +5175,13 @@ class PanPikpakSpider:
             rt = (j or {}).get("refresh_token") or ""
             if rt:
                 self.refresh_token = rt
+                self._save_rt_cache()
             self.token_exp = time.time() + int(
                 (j or {}).get("expires_in") or 7200)
         return tok
 
     def _refresh_access(self):
+        self._last_refresh_err = ""
         if not self.refresh_token:
             return ""
         body = json.dumps({"client_id": PK_CLIENT_ID,
@@ -5135,8 +5196,13 @@ class PanPikpakSpider:
                 rt = (j or {}).get("refresh_token") or ""
                 if rt:
                     self.refresh_token = rt
+                    self._save_rt_cache()
                 self.token_exp = time.time() + int(
                     (j or {}).get("expires_in") or 7200)
+        else:
+            self._last_refresh_err = (
+                (j or {}).get("error_description")
+                or (j or {}).get("error") or "refresh_token 换票失败")
         return tok
 
     def _auth(self):
@@ -5144,23 +5210,83 @@ class PanPikpakSpider:
         with self._lock:
             if self.access_token and time.time() < self.token_exp - 60:
                 return self.access_token
+        errs = []
         if self.refresh_token:
             try:
                 if self._refresh_access():
                     return self.access_token
-            except Exception:
-                pass
-        if self.raw_token and not (self.offline_user and self.offline_pass):
-            # 直接贴的 access_token：先当可用，401 时再报错
+                errs.append(self._last_refresh_err or "refresh_token 无效")
+            except Exception as e:
+                errs.append(str(e))
+        if self.raw_token:
+            # 直接贴的 access_token：先当可用，401 时再报错（或刷新）
             with self._lock:
                 self.access_token = self.raw_token
                 self.token_exp = time.time() + 1800
             return self.access_token
         if self.offline_user and self.offline_pass:
             return self._signin()
+        if errs:
+            raise ValueError(
+                "PikPak 登录已失效（refresh_token 过期或已被轮换/被踢）：%s"
+                % errs[0])
         return ""
 
+    # ---------- 离线接口专用的人机验证（X-Captcha-Token） ----------
+    def _captcha_for(self, action, tok="", force=False):
+        """为某个接口动作申请 captcha_token 并缓存；失败返回空串。"""
+        now = time.time()
+        with self._lock:
+            hit = self._api_caps.get(action)
+            if hit and not force and hit[1] > now:
+                return hit[0]
+        ts = str(int(time.time() * 1000))
+        s = PK_CLIENT_ID + PK_VERSION + PK_PACKAGE + self.device + ts
+        for a in PK_ALGOS:
+            s = hashlib.md5((s + a).encode()).hexdigest()
+        body = json.dumps({
+            "action": action, "captcha_token": "",
+            "client_id": PK_CLIENT_ID, "device_id": self.device,
+            "meta": {"client_version": PK_VERSION,
+                     "package_name": PK_PACKAGE, "user_id": "",
+                     "timestamp": ts, "captcha_sign": "1." + s}}).encode()
+        try:
+            j = self._api_req(PK_API_USER + "/v1/shield/captcha/init",
+                              "POST", body, tok)
+        except Exception:
+            j = {}
+        cap = (j or {}).get("captcha_token") or ""
+        if cap:
+            ttl = 180
+            try:
+                exp = int((j or {}).get("expires_in") or 0)
+                if exp > 0:
+                    ttl = max(30, min(600, exp - 30))
+            except Exception:
+                pass
+            with self._lock:
+                self._api_caps[action] = (cap, now + ttl)
+        return cap
+
+    def _offline_req(self, url, method="GET", body=None, tok=""):
+        """账号/云下载请求统一带 X-Captcha-Token；error_code=9 时刷新重试一次。
+        旧版这里完全没带验证码头，离线提交必被 PikPak 打回
+        "Verification code is invalid"。"""
+        path = urllib.parse.urlparse(url).path
+        action = "%s:%s" % (method, path)
+        cap = self._captcha_for(action, tok)
+        j = self._api_req(url, method, body, tok, cap)
+        if isinstance(j, dict) and j.get("error_code") == 9:
+            cap = self._captcha_for(action, tok, force=True)
+            j = self._api_req(url, method, body, tok, cap)
+        return j
+
     def offline_add(self, magnet):
+        def _is_auth_err(j):
+            code = (j or {}).get("error_code")
+            return (code in (16, 401)
+                    or "authenticat" in str((j or {}).get("error") or "").lower())
+
         tok = self._auth()
         if not tok:
             raise ValueError("未配置 PikPak 账号")
@@ -5169,20 +5295,36 @@ class PanPikpakSpider:
             "params": {"predict_speed": "NORMAL",
                        "with_thumbnail": "true",
                        "url": magnet}}).encode()
-        j = self._api_req(PK_API_DRIVE + "/drive/v1/files", "POST", body, tok)
+        url = PK_API_DRIVE + "/drive/v1/files"
+        j = self._offline_req(url, "POST", body, tok)
         tid = (j or {}).get("id") or (j or {}).get("task_id") or ""
+        # access_token 过期：有 refresh_token 就当场换票再提交一次
+        if not tid and _is_auth_err(j) and self.refresh_token:
+            with self._lock:
+                self.access_token = ""
+                self.token_exp = 0.0
+            try:
+                if self._refresh_access():
+                    tok = self.access_token
+                    self._api_caps.clear()
+                    j = self._offline_req(url, "POST", body, tok)
+                    tid = (j or {}).get("id") or (j or {}).get("task_id") or ""
+            except Exception:
+                pass
         if not tid:
-            code = (j or {}).get("error_code")
-            if code in (16, 401) or "authenticat" in str(
-                    (j or {}).get("error") or "").lower():
+            if _is_auth_err(j):
                 with self._lock:
                     self.access_token = ""
                     self.token_exp = 0.0
                 raise ValueError(
                     "PikPak 登录已失效（token 过期或被踢），"
-                    "请更新 pikpak_refresh_token 或账号密码")
+                    "请更新 pikpak_refresh_token / access_token 或账号密码")
             err = ((j or {}).get("error_description")
                    or (j or {}).get("error") or "提交失败")
+            if (j or {}).get("error_code") == 9 or "verification code" in str(
+                    err).lower() or "captcha" in str(err).lower():
+                err += ("（人机验证未通过：稍等几秒重试；仍不行就换 115/6盘/光鸭/"
+                        "磁力 线路，或确认账号/网络没被风控）")
             raise ValueError("PikPak 云下载提交失败：%s" % err)
         ih = self._magnet_hash(magnet)
         if ih:
@@ -5196,7 +5338,7 @@ class PanPikpakSpider:
             return {}
         url = (PK_API_DRIVE + "/drive/v1/tasks/"
                + urllib.parse.quote(str(tid)))
-        return self._api_req(url, "GET", None, tok) or {}
+        return self._offline_req(url, "GET", None, tok) or {}
 
     def offline_find(self, ih):
         tok = self._auth()
@@ -5205,8 +5347,8 @@ class PanPikpakSpider:
         qs = urllib.parse.urlencode({"type": "offline", "page_size": "100",
                                      "limit": "100"})
         try:
-            j = self._api_req(PK_API_DRIVE + "/drive/v1/tasks?" + qs,
-                              "GET", None, tok)
+            j = self._offline_req(PK_API_DRIVE + "/drive/v1/tasks?" + qs,
+                                  "GET", None, tok)
         except Exception:
             return {}
         for t in (j or {}).get("tasks") or []:
@@ -5226,7 +5368,7 @@ class PanPikpakSpider:
                                      "with_audit": "true"})
         url = (PK_API_DRIVE + "/drive/v1/files/"
                + urllib.parse.quote(str(file_id)) + "?" + qs)
-        j = self._api_req(url, "GET", None, tok)
+        j = self._offline_req(url, "GET", None, tok)
         link = (j or {}).get("web_content_link") or ""
         if not link and (j or {}).get("medias"):
             try:
