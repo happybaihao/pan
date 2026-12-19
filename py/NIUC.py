@@ -3907,11 +3907,85 @@ PK_PASS_RE = re.compile(
     r"(?:提取码|提取碼|密\s*码|密码|口令|pass_?code|pwd)"
     r"\s*[:：=]?\s*([A-Za-z0-9]{3,16})", re.I)
 PK_NAME_BAD_RE = re.compile(r"[$#&\r\n\t]")
-# PikPak 接口：默认按系统/环境网络直连，连不上再自动走 ext 里配的那条代理
+# PikPak 接口和 CDN 下载在大陆直连不通（地区限制），需走代理出网。
+# 壳子开启代理订阅后本地监听 127.0.0.1:6666（混合端口，HTTP/SOCKS 都能进）。
+# ext 里 "pikpakProxy": "127.0.0.1:6666" 即可；不写也默认用它，
+# 写 1/auto 等同默认地址，写 0/空 才关闭（关闭则直连）。
+# 没写时若全局 ext proxy 是 http(s) 代理，优先沿用全局那条。
 try:
     PK_OPENER = urllib.request.build_opener()
 except Exception:
     PK_OPENER = None
+
+_SHELL_PROXY = "127.0.0.1:6666"
+_PK_PROXY = ""
+_PK_PROXY_OFF = ("0", "false", "off", "no", "关", "关闭", "none", "direct")
+_PK_PROXY_ON = ("1", "true", "on", "yes", "auto", "自动", "是", "开", "启用")
+_PK_OPENER_CACHE = {}
+
+
+def _pk_proxy_addr(value=None):
+    """把 127.0.0.1:6666 / http://… / auto / 0 归一成 (host, port)；关闭返回 None。"""
+    s = str(_PK_PROXY if value is None else (value or "")).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in _PK_PROXY_OFF:
+        return None
+    if low in _PK_PROXY_ON:
+        s = _SHELL_PROXY
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[-1]
+    host, sep, port = s.rpartition(":")
+    if not sep:
+        host, port = s, "6666"
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 6666
+    host = host.strip("[] ") or "127.0.0.1"
+    if port <= 0 or port > 65535:
+        port = 6666
+    return host, port
+
+
+def _pk_proxy_url():
+    addr = _pk_proxy_addr()
+    return "http://%s:%d" % addr if addr else ""
+
+
+def _apply_pk_proxy(value=None):
+    """设置 PikPak 专用代理（PikPak 接口 + CDN 取流共用）。
+    value 为 None（ext 没写这个键）时：全局 ext proxy 若是 http(s)/host:port
+    就沿用，否则默认壳子 127.0.0.1:6666。返回归一后的代理 URL，空串=直连。"""
+    global _PK_PROXY
+    s = "" if value is None else str(value).strip()
+    if value is None:
+        g = str(_NET_PROXY or "").strip()
+        s = g if g else _SHELL_PROXY
+    _PK_PROXY = s
+    return _pk_proxy_url()
+
+
+def _pk_opener(proxy=None):
+    """按给定代理拿 urllib opener；空串强制直连（不吃环境变量代理）。"""
+    px = _pk_proxy_url() if proxy is None else str(proxy or "")
+    op = _PK_OPENER_CACHE.get(px)
+    if op is not None:
+        return op
+    try:
+        h = urllib.request.ProxyHandler(
+            {"http": px, "https": px} if px else {})
+        op = urllib.request.build_opener(h)
+    except Exception:
+        op = PK_OPENER or urllib.request.build_opener()
+    if len(_PK_OPENER_CACHE) > 8:
+        _PK_OPENER_CACHE.clear()
+    _PK_OPENER_CACHE[px] = op
+    return op
 
 
 class _PkStreamProxy:
@@ -3988,7 +4062,7 @@ class _PkStreamProxy:
             return False
         try:
             req = urllib.request.Request(self.base_url() + "/probe/" + sid)
-            with (PK_OPENER or urllib.request).open(req, timeout=8) as r:
+            with _pk_opener("").open(req, timeout=8) as r:
                 return r.status == 200 and bool(r.read(1))
         except Exception:
             return False
@@ -4031,7 +4105,8 @@ class _PkStreamProxy:
 
     def _conn(self, url):
         scheme, host, port, _p = self._split(url)
-        key = (scheme, host, port)
+        proxy = _pk_proxy_addr()
+        key = (scheme, host, port, proxy)
         c = getattr(_LSP_TL, "c", None)
         if c is not None and getattr(_LSP_TL, "k", None) == key:
             return c
@@ -4040,7 +4115,16 @@ class _PkStreamProxy:
                 c.close()
             except Exception:
                 pass
-        if scheme == "https":
+        if proxy:
+            # 经壳子本地代理取流：https 走 CONNECT 隧道，http 明文直接连代理
+            phost, pport = proxy
+            if scheme == "https":
+                c = _lsp_http.HTTPSConnection(phost, pport, timeout=30,
+                                              context=self._tls())
+                c.set_tunnel(host, port)
+            else:
+                c = _lsp_http.HTTPConnection(phost, pport, timeout=30)
+        elif scheme == "https":
             c = _lsp_http.HTTPSConnection(host, port, timeout=30,
                                           context=self._tls())
         else:
@@ -4048,6 +4132,14 @@ class _PkStreamProxy:
         _LSP_TL.c = c
         _LSP_TL.k = key
         return c
+
+    def _req_path(self, url):
+        """http 明文经代理时请求行要 absolute-URI；https 走 CONNECT 用原路径。"""
+        scheme, host, port, path = self._split(url)
+        if scheme == "http" and _pk_proxy_addr():
+            hp = host if port == 80 else "%s:%d" % (host, port)
+            return "http://%s%s" % (hp, path)
+        return path
 
     @staticmethod
     def _drop():
@@ -4092,7 +4184,7 @@ class _PkStreamProxy:
             h["Accept-Encoding"] = "identity"
             h.setdefault("User-Agent", "Mozilla/5.0")
             try:
-                _scheme, _host, _port, path = self._split(url)
+                path = self._req_path(url)
                 c = self._conn(url)
                 c.request("GET", path, headers=h)
                 r = c.getresponse()
@@ -4147,7 +4239,7 @@ class _PkStreamProxy:
                 h["Range"] = "bytes=%d-%d" % (sh, sh)
                 h["Accept-Encoding"] = "identity"
                 h.setdefault("User-Agent", "Mozilla/5.0")
-                _scheme, _host, _port, path = self._split(url)
+                path = self._req_path(url)
                 c = self._conn(url)
                 c.request("GET", path, headers=h)
                 r = c.getresponse()
@@ -4497,7 +4589,8 @@ class PanPikpakSpider:
         self.budget = 7.0
         self.req_timeout = 12
         self.use_proxy = True
-        self._opener = PK_OPENER
+        self.pikpak_proxy = ""
+        self._opener = None
         self.device = hashlib.md5(b"niuc-pikpak-share").hexdigest()
         self.token = ""
         self._ua = self._build_ua()
@@ -4562,7 +4655,25 @@ class PanPikpakSpider:
             pass
         self.req_timeout = _num(("pikpak_timeout", "pikpakTimeout"),
                                 12, 5, 40)
-        self.use_proxy = _flag(("pikpak_proxy", "pikpakProxy"), True)
+        # PikPak 专用代理：写地址(127.0.0.1:6666) / auto / 1 走代理；
+        # 0/空 关闭直连；不写默认壳子 127.0.0.1:6666（没开代理自动回退直连）
+        raw_pk_proxy = None
+        for k in ("pikpak_proxy", "pikpakProxy", "pikpak代理"):
+            if k in ext:
+                raw_pk_proxy = ext.get(k)
+                break
+        self.pikpak_proxy = _apply_pk_proxy(raw_pk_proxy)
+        _relay = None
+        for k in ("streamProxy", "stream_proxy", "pikpak_stream_proxy",
+                  "pikpakStreamProxy"):
+            if k in ext and ext.get(k) is not None:
+                _relay = _flag((k,), True)
+                break
+        # 本地分片中转：显式 streamProxy 优先；否则代理开着就中转
+        # （大陆 CDN 直连不通，必须经本地中转由本进程走代理拉流）
+        self.use_proxy = (bool(self.pikpak_proxy) if _relay is None
+                          else _relay)
+        self._opener = None
 
         # 账号 / 云下载：只填一个 token 也行，填账号密码也行
         def _text(keys):
@@ -4717,24 +4828,36 @@ class PanPikpakSpider:
                 % (PK_PACKAGE, PK_VERSION, PK_CLIENT_ID, PK_VERSION,
                    self.device, sign, int(time.time() * 1000), PK_PACKAGE))
 
+    @staticmethod
+    def _clone_req(req):
+        """urllib 尝试代理失败后会把 Request.host 改写成代理地址，
+        回退直连必须用干净的 Request，否则会连到代理端口上。"""
+        r2 = urllib.request.Request(
+            req.full_url, data=req.data,
+            headers=dict(getattr(req, "headers", None) or {}),
+            method=req.get_method())
+        for k, v in (getattr(req, "unredirected_hdrs", None) or {}).items():
+            r2.add_unredirected_header(k, v)
+        return r2
+
     def _open(self, req):
-        """先按当前网络直连；连不上再用 ext 里配的代理兜一把，
-        认到哪条能通就记住哪条。"""
-        openers = []
-        if self._opener is not None:
-            openers.append(self._opener)
-        alt = _urllib_opener()
-        if alt is not None and alt is not self._opener:
-            openers.append(alt)
-        if not openers:
-            openers = [PK_OPENER or urllib.request]
+        """代理优先（ext pikpakProxy，默认壳子 127.0.0.1:6666），
+        代理连不上自动回退直连；认到哪条能通就记住哪条。"""
+        cands = []
+        px = _pk_proxy_url()
+        if px:
+            cands.append(_pk_opener(px))
+        cands.append(_pk_opener(""))
+        if self._opener is not None and self._opener in cands:
+            cands.remove(self._opener)
+            cands.insert(0, self._opener)
         last = None
-        for op in openers:
+        for op in cands:
             try:
-                with op.open(req, timeout=self.req_timeout) as r:
+                with op.open(self._clone_req(req),
+                             timeout=self.req_timeout) as r:
                     data = r.read()
-                if op is not openers[0]:
-                    self._opener = op
+                self._opener = op
                 return data
             except Exception as e:
                 last = e
@@ -4782,8 +4905,14 @@ class PanPikpakSpider:
             "SHARE_EXPIRED": "分享已过期",
             "DELETED": "分享已被删除",
             "SHARE_DELETED": "分享已被删除",
-            "FORBIDDEN": "分享被限制访问",
-            "BANNED": "分享被限制访问",
+            "FORBIDDEN": "分享被限制访问（地区/网络受限时需走代理："
+                         "ext 填 pikpakProxy 或开壳子代理）",
+            "BANNED": "分享被限制访问（地区/网络受限时需走代理："
+                      "ext 填 pikpakProxy 或开壳子代理）",
+            "PROHIBITED": "分享被限制访问（可能地区/网络受限：大陆需开壳子代理，"
+                          "ext 填 pikpakProxy；也可能是内容违规）",
+            "SHARE_PROHIBITED": "分享被限制访问（可能地区/网络受限：大陆需开壳子代理，"
+                                "ext 填 pikpakProxy；也可能是内容违规）",
         }
         return known.get(status, "分享状态 %s" % status)
 
