@@ -129,7 +129,10 @@ _CONFIG = {
     "pikpak_max_share": 2,
     "pikpak_shares": {},
     "magnet": True,
-    "magnet_limit": 8,
+    "magnet_limit": 0,
+    "magnet_play": "auto",
+    "magnet_pan": "auto",
+    "magnet_play_wait": 15,
     "page_ttl": PAGE_TTL,
     "detail_ttl": DETAIL_TTL,
     "referer": REFERER,
@@ -1119,63 +1122,113 @@ def _pk_line(movie, slug, cfg):
     return eps, note
 
 
-def _mag_eps(movie, limit=8):
-    mags = (movie or {}).get("magnets") or []
-    eps, seen = [], set()
-    for m in mags:
-        if not isinstance(m, dict):
+# 磁力线路补公共 tracker：站点给的 magnet 大多只有 dn，没有 tracker。
+# OK影视 内置 BT 引擎靠 DHT + tracker 找 peer，补上能明显提速。
+MAG_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.moeking.me:6969/announce",
+)
+
+MAG_MAX_ITEMS = 40
+
+_SIZE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB|B)\b", re.I)
+
+
+def _size_bytes(text):
+    """'1.4 GB' -> 字节数；解析不出来返回 0（排序时垫底）"""
+    m = _SIZE_RE.search(_text(text).replace(" ", ""))
+    if not m:
+        return 0
+    try:
+        val = float(m.group(1))
+    except Exception:
+        return 0
+    mul = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3,
+           "TB": 1024 ** 4}.get(m.group(2).upper(), 1)
+    return int(val * mul)
+
+
+def _mag_hash(link):
+    m = re.search(r"btih:([A-Za-z0-9]{32,40})", _text(link), re.I)
+    return m.group(1).lower() if m else ""
+
+
+def _mag_with_trackers(link):
+    """给 magnet 补公共 tracker（已有的不重复加）"""
+    link = _text(link)
+    if not link.lower().startswith("magnet:"):
+        return link
+    low = link.lower()
+    add = [t for t in MAG_TRACKERS
+           if urllib.parse.quote(t, safe="").lower() not in low]
+    if not add:
+        return link
+    sep = "" if link.endswith("&") else "&"
+    return link + sep + "&".join("tr=" + urllib.parse.quote(t, safe="")
+                                for t in add)
+
+
+def _mag_eps(movie, limit=0):
+    """磁力线路：按体积从大到小排，大文件（高码率）排最前面"""
+    eps, used = [], set()
+    for it in _offline_items(movie, limit=limit):
+        label = it["label"]
+        if label in used:
             continue
-        link = _text(m.get("link"))
-        if not link.lower().startswith("magnet:") or link in seen:
-            continue
-        seen.add(link)
-        size = _text(m.get("size")) or "磁力"
-        eps.append("磁力 %s$mag:%s" % (
-            size, base64.b64encode(link.encode("utf-8")).decode("ascii")))
-        if len(eps) >= limit:
-            break
+        used.add(label)
+        b64 = base64.b64encode(it["magnet"].encode("utf-8")).decode("ascii")
+        eps.append("%s$mag:%s" % (label, b64))
     return eps
 
 
 def _mag_block(movie, limit=6):
-    """写进简介的磁力清单，方便复制去网盘离线。"""
-    mags = (movie or {}).get("magnets") or []
-    lines, seen = [], set()
-    for m in mags:
-        if not isinstance(m, dict):
-            continue
-        link = _text(m.get("link"))
-        if not link.lower().startswith("magnet:") or link in seen:
-            continue
-        seen.add(link)
-        size = _text(m.get("size"))
-        lines.append("%s  %s" % (size or "-", link))
-        if len(lines) >= limit:
-            break
+    """写进简介的磁力清单（按体积降序，大的在前），方便复制去网盘离线。"""
+    lines = []
+    for it in _offline_items(movie, limit=limit):
+        lines.append("%s  %s" % (it["size"] or "-", it["magnet"]))
     return lines
 
 
 
 
-def _offline_items(movie, limit=8):
-    """站点磁力 -> 网盘离线用的 items（按 info_hash 去重，名称带体积）"""
-    out, seen = [], set()
+def _offline_items(movie, limit=0):
+    """站点磁力 -> 网盘离线用的 items（按 info_hash 去重，按体积降序）
+
+    limit=0 表示全部保留（内部上限 MAG_MAX_ITEMS 条）。
+    站点磁力是别人上传的种子，大小从几百 MB 到几 GB，大的通常码率高，
+    所以统一按体积从大到小排：四家网盘线 + 磁力线都按这个顺序取，
+    用户点第一条就是这批磁力里最大的那个。
+    """
+    raw, seen = [], set()
     for m in (movie or {}).get("magnets") or []:
         if not isinstance(m, dict):
             continue
         link = _text(m.get("link"))
         if not link.lower().startswith("magnet:"):
             continue
-        mm = re.search(r"btih:([A-Za-z0-9]{32,40})", link, re.I)
-        h = (mm.group(1).lower() if mm else "")
+        h = _mag_hash(link)
         if not h or h in seen:
             continue
         seen.add(h)
         size = _text(m.get("size"))
+        raw.append({"hash": h, "magnet": link, "size": size,
+                    "bytes": _size_bytes(size)})
+    raw.sort(key=lambda x: x["bytes"], reverse=True)
+    try:
+        cap = int(limit or 0)
+    except Exception:
+        cap = 0
+    cap = min(cap, MAG_MAX_ITEMS) if cap > 0 else MAG_MAX_ITEMS
+    out = []
+    for it in raw[:cap]:
+        size, h = it["size"], it["hash"]
         lbl = ("%s 磁力[%s]" % (size, h[:8])) if size else ("磁力[%s]" % h[:8])
-        out.append({"label": lbl, "hash": h, "magnet": link})
-        if len(out) >= max(1, limit):
-            break
+        out.append({"label": lbl, "hash": h, "magnet": it["magnet"],
+                    "size": size, "bytes": it["bytes"]})
     return out
 
 
@@ -6560,12 +6613,33 @@ class Spider(object):
         _CONFIG["pikpak_shares"] = (cfg.get("pikpak_shares")
                                     if isinstance(cfg.get("pikpak_shares"),
                                                   (dict, str)) else {})
-        for k in ("pikpak_max_share", "magnet_limit"):
-            if cfg.get(k) is not None:
-                try:
-                    _CONFIG[k] = max(1, min(20, int(cfg.get(k))))
-                except Exception:
-                    pass
+        if cfg.get("pikpak_max_share") is not None:
+            try:
+                _CONFIG["pikpak_max_share"] = max(
+                    1, min(20, int(cfg.get("pikpak_max_share"))))
+            except Exception:
+                pass
+        # magnet_limit 允许 0 / 负数 = 全部列出（站点磁力全部保留，按体积降序）
+        if cfg.get("magnet_limit") is not None:
+            try:
+                v = int(cfg.get("magnet_limit"))
+                _CONFIG["magnet_limit"] = max(0, min(MAG_MAX_ITEMS, v))
+            except Exception:
+                pass
+        _CONFIG["magnet_play"] = _text(
+            cfg.get("magnetPlay") or cfg.get("magnet_play")
+            or "auto").lower()
+        if _CONFIG["magnet_play"] not in ("auto", "bt", "offline"):
+            _CONFIG["magnet_play"] = "auto"
+        _CONFIG["magnet_pan"] = _text(
+            cfg.get("magnetPan") or cfg.get("magnet_pan")
+            or "auto").lower()
+        if cfg.get("magnetPlayWait") is not None:
+            try:
+                _CONFIG["magnet_play_wait"] = max(
+                    0, min(60, int(cfg.get("magnetPlayWait"))))
+            except Exception:
+                pass
         for k in ("page_ttl", "detail_ttl"):
             if cfg.get(k) is not None:
                 try:
@@ -6761,8 +6835,8 @@ class Spider(object):
 
         # 线路顺序：在线(AI去码/原画) → 6盘 → 115盘 → 光鸭盘
         #           → PikPak免登 → PikPak离线 → 磁力
-        items = _offline_items(movie,
-                               limit=_int(_CONFIG.get("magnet_limit"), 8) or 8)
+        items = _offline_items(
+            movie, limit=_int(_CONFIG.get("magnet_limit"), 0))
         pan_lines = self._offline_lines(items)
         for _name, _eps in pan_lines:
             if _eps:
@@ -6780,7 +6854,8 @@ class Spider(object):
             urls.append("#".join(pp_eps))
 
         if _flag(_CONFIG.get("magnet"), True):
-            mag_eps = _mag_eps(movie, limit=_int(_CONFIG.get("magnet_limit"), 8) or 8)
+            mag_eps = _mag_eps(
+                movie, limit=_int(_CONFIG.get("magnet_limit"), 0))
             if mag_eps:
                 froms.append("磁力")
                 urls.append("#".join(mag_eps))
@@ -6951,9 +7026,10 @@ class Spider(object):
                 murl = base64.b64decode(pid[4:]).decode("utf-8")
             except Exception:
                 murl = ""
-            return {"parse": 0, "jx": 0, "playUrl": "", "url": murl,
-                    "header": header,
-                    "msg": "" if murl else "磁力链接不规范"}
+            if not murl or not murl.lower().startswith("magnet:"):
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                        "header": header, "msg": "磁力链接不规范"}
+            return self._magnet_play(murl, header)
 
         if not pid.startswith("getav:"):
             return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
@@ -7178,6 +7254,162 @@ class Spider(object):
             except Exception:
                 pass
         return eps
+
+    # ------------------------------------------------ 磁力线路播放 --------
+
+    MAG_PAN_ALIAS = {
+        "115": "115", "115pan": "115", "pan115": "115", "115盘": "115",
+        "6": "6pan", "6pan": "6pan", "pan6": "6pan", "6盘": "6pan",
+        "gy": "gy", "guangya": "gy", "guangyapan": "gy", "光鸭": "gy",
+        "pikpak": "pikpak", "pp": "pikpak", "pikpakoff": "pikpak",
+        "auto": "auto", "": "auto",
+    }
+
+    def _mag_pan_list(self):
+        order = ["6pan", "115", "gy", "pikpak"]
+        want = self.MAG_PAN_ALIAS.get(
+            _text(_CONFIG.get("magnet_pan") or "auto").lower(), "auto")
+        if want in order:
+            return [want] + [k for k in order if k != want]
+        return order
+
+    def _pan_ready(self, key):
+        try:
+            if key == "115":
+                return bool(self.p115 is not None
+                            and getattr(self.p115, "enable_offline_115", False)
+                            and getattr(self.p115, "cookie", ""))
+            if key == "6pan":
+                return bool(self.p6 is not None
+                            and getattr(self.p6, "enable_offline_pan6", False)
+                            and (getattr(self.p6, "pan6_user", "")
+                                 or getattr(self.p6, "access_token", "")))
+            if key == "gy":
+                return bool(self.pgy is not None
+                            and getattr(self.pgy, "enable_offline_gy", False)
+                            and (getattr(self.pgy, "refresh_token", "")
+                                 or getattr(self.pgy, "access_token", "")))
+            if key == "pikpak":
+                return bool(self.pkoff is not None
+                            and getattr(self.pkoff, "enabled", True)
+                            and self.pkoff.has_account())
+        except Exception:
+            return False
+        return False
+
+    def _pan_cached_url(self, key, h):
+        """这部之前离线过就直接换直链，不重复提交任务"""
+        try:
+            if key == "pikpak":
+                fc = (getattr(self.pkoff, "files", {}) or {}).get(h) or {}
+                if fc.get("url") and time.time() < fc.get("expire", 0):
+                    return _text(fc.get("url"))
+                return ""
+            if key == "gy":
+                c = (getattr(self.pgy, "_cache_file", {}) or {}).get(h)
+                if isinstance(c, dict) and c.get("fid"):
+                    return _text(self.pgy._open_url(c.get("fid")))
+                return ""
+            if key == "115":
+                file_cache = getattr(self.p115, "_cache_115_file", {}) or {}
+                pc = file_cache.get(h) or file_cache.get(h.upper())
+                if pc:
+                    self.p115._115_pc_hash[str(pc)] = h
+                    r = self.p115.playerContent(
+                        0, ["pan115f:%s@%s" % (pc, h)], None)
+                    return _text((r or {}).get("url"))
+                return ""
+            if key == "6pan":
+                file_cache = getattr(self.p6, "_cache_pan6_file", {}) or {}
+                fp = file_cache.get(h) or file_cache.get(h.upper())
+                if fp:
+                    r = self.p6.playerContent(0, ["pan6f:%s" % fp], None)
+                    return _text((r or {}).get("url"))
+                return ""
+        except Exception:
+            return ""
+        return ""
+
+    def _pan_submit(self, key, magnet, wait):
+        """-> (url, msg)"""
+        try:
+            if key == "115" and self.p115 is not None:
+                old = getattr(self.p115, "pan115_play_wait", 30)
+                try:
+                    self.p115.pan115_play_wait = wait
+                    r = self.p115._submit_offline_115(magnet)
+                finally:
+                    self.p115.pan115_play_wait = old
+                r = r or {}
+                return _text(r.get("url")), _text(r.get("msg"))
+            if key == "6pan" and self.p6 is not None:
+                old = getattr(self.p6, "pan6_play_wait", 30)
+                try:
+                    self.p6.pan6_play_wait = wait
+                    r = self.p6._submit_offline_pan6(magnet)
+                finally:
+                    self.p6.pan6_play_wait = old
+                r = r or {}
+                return _text(r.get("url")), _text(r.get("msg"))
+            if key == "gy" and self.pgy is not None:
+                r = self.pgy.submit_and_play(magnet, wait=wait) or {}
+                return _text(r.get("url")), _text(r.get("msg"))
+            if key == "pikpak" and self.pkoff is not None:
+                r = self.pkoff.play(magnet, wait=wait) or {}
+                return _text(r.get("url")), _text(r.get("msg"))
+        except Exception as e:
+            return "", "网盘离线出错: %s" % str(e)[:40]
+        return "", ""
+
+    def _magnet_play(self, magnet, header):
+        """磁力线路播放，三条路依次兜：
+
+        1) 已有离线结果（某个盘下过这部）-> 直链，秒开
+        2) 没有就按可用盘顺序当场提交离线，等一小会儿拿直链
+        3) 还是不行 -> 把补好 tracker 的磁力原样交给 OK影视 内置 BT 播
+
+        ext：
+          magnetPlay = auto（默认，先网盘后 BT）/ bt（只给 BT）
+                     / offline（只走网盘离线）
+          magnetPan  = auto / 115 / 6pan / gy / pikpak（优先哪个盘）
+          magnetPlayWait = 15（提交离线后最多等几秒）
+        """
+        h = _mag_hash(magnet)
+        mode = _text(_CONFIG.get("magnet_play") or "auto").lower()
+        bt_url = _mag_with_trackers(magnet)
+        if mode == "bt" or not h:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": bt_url,
+                    "header": header}
+        pans = [k for k in self._mag_pan_list() if self._pan_ready(k)]
+        for k in pans:
+            url = self._pan_cached_url(k, h)
+            if url:
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+                        "header": header}
+        if mode == "offline" and not pans:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": bt_url,
+                    "header": header,
+                    "msg": "没有可用的网盘账号，磁力交给播放器内置下载"}
+        try:
+            budget = max(0, int(_CONFIG.get("magnet_play_wait") or 0))
+        except Exception:
+            budget = 15
+        note = ""
+        for k in pans:
+            if budget <= 0:
+                break
+            url, msg = self._pan_submit(k, magnet, budget)
+            if url:
+                return {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+                        "header": header}
+            note = msg or note
+        if mode == "offline":
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": header,
+                    "msg": (note or "云下载还没好") + "，下完再点一次就能播"}
+        return {"parse": 0, "jx": 0, "playUrl": "", "url": bt_url,
+                "header": header,
+                "msg": note or "磁力已交给播放器内置下载"}
 
     def _p6_prewarm_async(self, items):
         try:
