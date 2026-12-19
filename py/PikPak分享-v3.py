@@ -137,6 +137,18 @@ _BROWSER_UA = ("Mozilla/5.0 (Linux; Android 13; M2004J7AC) "
                "Chrome/124.0.0.0 Mobile Safari/537.36")
 
 
+def _as_flag(value, default=False):
+    """ext 里的开关：1/true/on/yes/是 为开，0/false/off/no/否 为关。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "on", "yes", "y",
+                                          "是", "开", "打开", "启用")
+
+
 # ---------------- 本地 Range 代理（多线程分片拉流） ----------------
 # 参考 PikPak 代理方案：127.0.0.1 起本地 HTTP 服务，播放器连本地，
 # 代理以 16 线程按 512KB 分片并发向 CDN 拉 Range，带预加载与缓存。
@@ -207,6 +219,20 @@ class LocalStreamProxy:
 
     def base_url(self):
         return "http://127.0.0.1:%d" % self._port
+
+    def probe(self, sid, timeout=6):
+        """探一下代理能不能真取到这一条流：取不到就别给代理地址，
+        免得壳子点开是一堆 502（之前就是这个毛病）。"""
+        if not sid or not self._port:
+            return False
+        try:
+            req = urllib.request.Request(
+                "%s/probe/%s" % (self.base_url(), sid),
+                headers={"Range": "bytes=0-255"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status == 200 and bool(r.read(16))
+        except Exception:
+            return False
 
     def register(self, url, headers=None, size=0, refresh=None):
         if not url or not self._ensure_server():
@@ -342,7 +368,11 @@ class LocalStreamProxy:
                 self._drop()
             except Exception:
                 self._drop()
-                if attempt < 2 and self._maybe_refresh(it):
+                if attempt < 2:
+                    if self._maybe_refresh(it):
+                        continue
+                    # CDN 域名偶发解析失败 / 连接被掐：换新连接重试
+                    time.sleep(0.25 * (attempt + 1))
                     continue
         return b""
 
@@ -355,28 +385,37 @@ class LocalStreamProxy:
                 return it["size"]
             sh = int(it.get("shift") or 0)
             url = it.get("url") or ""
-            try:
-                h = dict(it.get("headers") or {})
-                h["Range"] = "bytes=%d-%d" % (sh, sh)
-                h["Accept-Encoding"] = "identity"
-                h.setdefault("User-Agent", "Mozilla/5.0")
-                _scheme, _host, _port, path = self._split(url)
-                c = self._conn(url)
-                c.request("GET", path, headers=h)
-                r = c.getresponse()
-                m = re.search(r"/(\d+)\s*$", r.getheader("Content-Range") or "")
-                if m:
-                    it["size"] = int(m.group(1))
-                ct = r.getheader("Content-Type")
-                if ct:
-                    it["ctype"] = ct
+            for attempt in range(3):
                 try:
-                    r.read(4096)
+                    h = dict(it.get("headers") or {})
+                    h["Range"] = "bytes=%d-%d" % (sh, sh)
+                    h["Accept-Encoding"] = "identity"
+                    h.setdefault("User-Agent", "Mozilla/5.0")
+                    _scheme, _host, _port, path = self._split(url)
+                    c = self._conn(url)
+                    c.request("GET", path, headers=h)
+                    r = c.getresponse()
+                    m = re.search(r"/(\d+)\s*$",
+                                  r.getheader("Content-Range") or "")
+                    if m:
+                        it["size"] = int(m.group(1))
+                    ct = r.getheader("Content-Type")
+                    if ct:
+                        it["ctype"] = ct
+                    try:
+                        r.read(4096)
+                    except Exception:
+                        pass
+                    self._drop()
+                    if it.get("size"):
+                        break
                 except Exception:
-                    pass
-                self._drop()
-            except Exception:
-                self._drop()
+                    self._drop()
+                    if attempt < 2:
+                        if self._maybe_refresh(it):
+                            continue
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
         return it.get("size") or 0
 
     @staticmethod
@@ -743,6 +782,11 @@ class Spider(_BaseSpider):
             self._catalog_proxy = str(
                 ext_obj.get("catalog_proxy") or ext_obj.get("catalogProxy")
                 or ext_obj.get("目录代理") or "").strip()
+            self._stream_proxy = _as_flag(
+                ext_obj.get("streamProxy") if "streamProxy" in ext_obj
+                else (ext_obj.get("stream_proxy")
+                      if "stream_proxy" in ext_obj
+                      else ext_obj.get("本地代理")), False)
             if seed:
                 self._seed_text = self._seed_from_ext(seed)
         elif isinstance(extend, str) and "mypikpak.com/s/" in extend:
@@ -761,6 +805,10 @@ class Spider(_BaseSpider):
         self._cse_token = ""
         self._cse_token_time = 0
         self._cse_libv = _CSE_LIBV
+        # 播放默认直接给 PikPak 直链（和 GetAV 一致）；
+        # ext 里 "streamProxy": 1 才启用本地分片代理
+        if not hasattr(self, "_stream_proxy"):
+            self._stream_proxy = False
         self.device = hashlib.md5(b"pikpak-fans-spider").hexdigest()
         self.token = ""
         self._ua = self._build_ua()
@@ -975,26 +1023,34 @@ class Spider(_BaseSpider):
             return {"parse": 0, "jx": 0, "url": "pics://" + url,
                     "header": {}}
         if url:
-            # 播放走本地 Range 代理：多线程分片并发拉流 + 预加载缓存；
-            # 直链过期时代理回调重新解析。代理起不来才回退直链。
-            try:
-                proxy = LocalStreamProxy.instance()
+            # 播放：默认直接把 PikPak 直链交给壳子（和 GetAV 的 PikPak
+            # 播放一模一样），壳子拿到 http 直链直接播，不经本地代理。
+            # 之前默认走本地代理，代理这台机器解析不了 CDN 域名时
+            # 整条线直接 502，点了就播不了。
+            #
+            # ext 里写 "streamProxy": 1 才走下面的本地分片代理
+            # （多线程预读 + 直链过期自动重解析），并且先探一下
+            # 代理能不能取到流，取不到就自动退回直链，不会再卡死。
+            if self._stream_proxy:
+                try:
+                    proxy = LocalStreamProxy.instance()
 
-                def _refresh():
-                    fresh = self._resolve_file_url(
-                        share_id, pass_code, file_id)
-                    return fresh, {"User-Agent": self._ua}
+                    def _refresh():
+                        fresh = self._resolve_file_url(
+                            share_id, pass_code, file_id)
+                        return fresh, {"User-Agent": self._ua}
 
-                sid = proxy.register(url, {"User-Agent": self._ua},
-                                     refresh=_refresh)
-                if sid:
-                    return {"parse": 0, "jx": 0,
-                            "url": "%s/s/%s" % (proxy.base_url(), sid),
-                            "header": {"User-Agent": self._ua}}
-            except Exception:
-                pass
+                    sid = proxy.register(url, {"User-Agent": self._ua},
+                                         refresh=_refresh)
+                    if sid and proxy.probe(sid):
+                        return {"parse": 0, "jx": 0,
+                                "url": "%s/s/%s" % (proxy.base_url(), sid),
+                                "header": {"User-Agent": self._ua}}
+                except Exception:
+                    pass
         return {"parse": 0, "jx": 0, "url": url,
-                "header": {"User-Agent": self._ua} if url else {}}
+                "header": {"User-Agent": self._ua,
+                           "Referer": "https://mypikpak.com/"} if url else {}}
 
     def _resolve_file_url(self, share_id, pass_code, file_id):
         if not share_id or not file_id:

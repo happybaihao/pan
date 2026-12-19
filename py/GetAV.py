@@ -18,7 +18,8 @@ GetAV 源（getav.co / getav.net）—— TVBox / OK影视 / 海阔 通用 py �
   5. PikPak免登         按番号在 PikPak 分享库找到同款分享，免账号解析成直链
   6. PikPak离线         站点磁力 → PikPak 账号离线下载 → 直链
                         （填 pikpakUser/pikpakPass 或 pikpakRefreshToken）
-  7. 磁力               站点自带的 magnet，集名带体积；复制去网盘离线或外部播放器
+  7. 磁力               站点自带的 magnet，点了直接交给播放器内置 BT 引擎播放
+                        （和 NIUC 的磁力线一致：pid 就是 magnet，parse=0 交给壳子）
 
 网盘线第一次点会当场提交离线，下完再点一次就出直链（115/PikPak 命中缓存时秒出）。
 115/6盘/光鸭 默认只留最近播的那一个离线文件，旧的自动清掉（可关）。
@@ -40,6 +41,11 @@ GetAV 源（getav.co / getav.net）—— TVBox / OK影视 / 海阔 通用 py �
     },
     "magnet": true,                    # 磁力线总开关
     "magnet_limit": 8,                 # 磁力最多列几条（网盘线共用这份磁力）
+    "magnetPlay": "bt",                # bt=磁力直接交播放器内置BT（默认，和NIUC一样）
+                                       # auto=先试网盘有缓存就播、没缓存再交BT
+                                       # offline=只走网盘离线（不下完不给BT）
+    "magnetPan": "auto",               # auto/6pan/115/gy/pikpak（auto 先试哪个盘）
+    "magnetPlayWait": 15,              # 只有 auto/offline 用：提交离线后最多等几秒
 
     # ---- 6盘 ----
     "pan6User": "", "pan6Pass": "",    # 6盘账号（或 pan6Token/pan6Refresh）
@@ -130,7 +136,7 @@ _CONFIG = {
     "pikpak_shares": {},
     "magnet": True,
     "magnet_limit": 0,
-    "magnet_play": "auto",
+    "magnet_play": "bt",
     "magnet_pan": "auto",
     "magnet_play_wait": 15,
     "page_ttl": PAGE_TTL,
@@ -1162,6 +1168,9 @@ def _mag_with_trackers(link):
     link = _text(link)
     if not link.lower().startswith("magnet:"):
         return link
+    # 站点偶尔给没编码的 dn（里面有空格），壳子按空格截断就播不了
+    if " " in link:
+        link = link.replace(" ", "%20")
     low = link.lower()
     add = [t for t in MAG_TRACKERS
            if urllib.parse.quote(t, safe="").lower() not in low]
@@ -1173,15 +1182,25 @@ def _mag_with_trackers(link):
 
 
 def _mag_eps(movie, limit=0):
-    """磁力线路：按体积从大到小排，大文件（高码率）排最前面"""
+    """磁力线路：按体积从大到小排。
+
+    pid 直接就是 magnet 链接（和 NIUC 的做法一样），壳子收到后用自己的
+    BT 引擎边下边播，不走网盘、不走离线。这里顺带补上公共 tracker，
+    BT 更容易找到 peer。只有 magnet 里带 # / $（会撞 play_url 分隔符）
+    时才退回 mag:<base64>，playerContent 里再解码成 magnet 交给壳子。
+    """
     eps, used = [], set()
     for it in _offline_items(movie, limit=limit):
         label = it["label"]
         if label in used:
             continue
         used.add(label)
-        b64 = base64.b64encode(it["magnet"].encode("utf-8")).decode("ascii")
-        eps.append("%s$mag:%s" % (label, b64))
+        link = _mag_with_trackers(it["magnet"])
+        if "#" in link or "$" in link:
+            b64 = base64.b64encode(link.encode("utf-8")).decode("ascii")
+            eps.append("%s$mag:%s" % (label, b64))
+        else:
+            eps.append("%s$%s" % (label, link))
     return eps
 
 
@@ -6628,9 +6647,9 @@ class Spider(object):
                 pass
         _CONFIG["magnet_play"] = _text(
             cfg.get("magnetPlay") or cfg.get("magnet_play")
-            or "auto").lower()
+            or "bt").lower()
         if _CONFIG["magnet_play"] not in ("auto", "bt", "offline"):
-            _CONFIG["magnet_play"] = "auto"
+            _CONFIG["magnet_play"] = "bt"
         _CONFIG["magnet_pan"] = _text(
             cfg.get("magnetPan") or cfg.get("magnet_pan")
             or "auto").lower()
@@ -7021,6 +7040,12 @@ class Spider(object):
                                "Referer": "https://mypikpak.com/"},
                     "format": "video/mp4"}
 
+        if pid.startswith("magnet:"):
+            # 磁力线：不碰网盘，直接把 magnet 交给壳子内置 BT 引擎
+            # （parse=0 + url=magnet，NIUC 的磁力线就是这么播的）
+            return {"parse": 0, "jx": 0, "playUrl": "",
+                    "url": _mag_with_trackers(pid), "header": header}
+
         if pid.startswith("mag:"):
             try:
                 murl = base64.b64decode(pid[4:]).decode("utf-8")
@@ -7362,20 +7387,20 @@ class Spider(object):
         return "", ""
 
     def _magnet_play(self, magnet, header):
-        """磁力线路播放，三条路依次兜：
+        """磁力线路播放。
 
-        1) 已有离线结果（某个盘下过这部）-> 直链，秒开
-        2) 没有就按可用盘顺序当场提交离线，等一小会儿拿直链
-        3) 还是不行 -> 把补好 tracker 的磁力原样交给 OK影视 内置 BT 播
+        默认（magnetPlay=bt）：直接返回 magnet，交给壳子内置 BT 引擎播放，
+        和 NIUC 的磁力线完全一致，不碰网盘、不提交离线。
 
-        ext：
-          magnetPlay = auto（默认，先网盘后 BT）/ bt（只给 BT）
-                     / offline（只走网盘离线）
-          magnetPan  = auto / 115 / 6pan / gy / pikpak（优先哪个盘）
-          magnetPlayWait = 15（提交离线后最多等几秒）
+        另两种模式只在用户自己配了 ext 时才用：
+          auto    = 先看网盘有没有下过（有就直接链秒开），没有走网盘离线，
+                    最后才交 BT
+          offline = 只走网盘离线，没下完就提示稍后再点，不给 BT
+          magnetPan      = auto / 115 / 6pan / gy / pikpak（auto 优先哪个盘）
+          magnetPlayWait = 15（auto/offline 提交离线后最多等几秒）
         """
         h = _mag_hash(magnet)
-        mode = _text(_CONFIG.get("magnet_play") or "auto").lower()
+        mode = _text(_CONFIG.get("magnet_play") or "bt").lower()
         bt_url = _mag_with_trackers(magnet)
         if mode == "bt" or not h:
             return {"parse": 0, "jx": 0, "playUrl": "", "url": bt_url,
