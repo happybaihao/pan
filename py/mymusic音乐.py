@@ -13,10 +13,18 @@ classes.dex 里真正负责联网的是两个纯 Java 类：
 能力范围（与插件一致）
 ----------------------
 * 搜索：netease / qq / kugou / kuwo / migu / bilibili / radio 七路并发聚合、按相关度排序
-* 取流：按来源走各自原生取流链；失败时走插件同款兜底（mcp 解析接口 + 跨源找歌再取流）
+* 取流：无损 FLAC 优先（默认开启，可用 ext.lossless=0 关闭）：
+  - 网易云：mcp wy.php?type=flac&level=lossless（插件兜底接口的无损档，实测直出 FLAC）
+  - QQ：mcp tx.php?level=lossless（插件兜底接口 `&type=flac` 的无损参数）→ 跨源无损
+  - 酷狗：mcp kg.php?hash=...&level=lossless（插件兜底接口无损档）→ 跨源无损
+  - 酷我：mobi.s convert_url_with_sign br=flac，校验返回 format=flac
+  - 咪咕 / B站 / 电台：尝试跨源匹配网易云无损（网易云 -> 酷狗 -> QQ）
+  - 以上都取不到无损时，自动回退插件原生的 MP3/AAC 取流链，不会影响播放
 * 歌词：netease weapi、QQ GetPlayLyricInfo、酷狗 krcs/lrc+krc 解密、酷我 newlyric(xor+zlib)、咪咕 resourceinfo
-* 首页：插件本身没有榜单/分类接口，只有「搜索」；这里的热词分类等价于「点一下就帮你搜这个词」，
-  筛选「音源」可只看某一源。播放走 detailContent(vod_play_url) → playerContent。
+* 首页：插件本身没有榜单/分类接口，只有「搜索」；这里独立补上分类/榜单（不依赖星海后端）：
+  网易云 10 个分区（每日推荐/Daily30/刷歌/精选歌单/热门榜单/新歌首发/新碟上架/热门歌手/
+  精选电台/曲风漫游）+ 歌单分类/新歌地区/歌手分类筛选，网易/QQ/酷狗/酷我/咪咕 5 个平台榜单
+  筛选，另保留「热词搜索」入口。播放走 detailContent(vod_play_url) → playerContent。
 
 备注
 ----
@@ -70,6 +78,15 @@ SEARCH_ORDER = ("netease", "qq", "kugou", "kuwo", "migu", "bilibili", "radio")
 FALLBACK_ORDER = ("kugou", "migu", "netease", "kuwo", "qq")          # 跨源借链顺序（来自插件 FALLBACK_ORDER）
 FALLBACK_SOURCES = ("netease", "qq", "kugou", "kuwo", "migu")        # 允许走解析兜底/跨源兜底的源
 
+# 无损 FLAC 配置（可在 config.json 的 ext 里覆盖：{"lossless": "1", "lossless_cross": "1"}）
+MCP_BASE = "https://mcp.nianxinxz.com/share/ceshi/"                   # 插件兜底用的 mcp 解析服务
+LOSSY_CACHE_TTL = 600                                                 # 无损直链缓存 10 分钟
+_CFG_LOSSLESS = True                                                  # 优先 FLAC（找不到自动回退 MP3/AAC）
+_CFG_CROSS_LOSSLESS = True                                            # 无损失败时跨源匹配无损
+_LOSSY_CACHE = {}
+_MCP_LOCK = threading.Lock()
+_MCP_LAST = [0.0]
+
 SOURCE_LABEL = {
     "netease": "网易云",
     "qq": "QQ音乐",
@@ -85,13 +102,49 @@ SEARCH_CACHE_MAX = 20
 PER_SOURCE = 20            # 每源一次搜多少条
 PAGE_LIMIT = 30
 
-# 首页「热词分类」：插件没有榜单接口，这里只放一些常见搜索词当入口
+# 首页「热词搜索」：保留原来的热词入口（作为分类的一项，不再占满首页）
 HOT_KEYWORDS = [
     "周杰伦", "林俊杰", "陈奕迅", "薛之谦", "邓紫棋", "李荣浩",
     "毛不易", "周深", "五月天", "许嵩", "晴天", "告白气球",
     "孤勇者", "演员", "后来", "起风了", "稻香", "夜曲",
     "海阔天空", "罗刹海市",
 ]
+
+# ---------- 分类 / 榜单（独立实现，取数只走各平台公开接口） ----------
+# 平台榜单 ID 沿用各站自身的编号；kind 用短码，和 mymusic 的 source 有一层映射
+HOME_LISTS = (
+    ("酷我热歌榜", "kw", "16"), ("酷我飙升榜", "kw", "93"),
+    ("酷我新歌榜", "kw", "17"), ("短视频排行榜", "kw", "158"),
+    ("QQ热歌榜", "qq", "26"), ("QQ飙升榜", "qq", "62"),
+    ("QQ新歌榜", "qq", "27"), ("QQ流行指数榜", "qq", "4"),
+    ("QQ抖音热歌榜", "qq", "60"), ("QQ国风热歌榜", "qq", "65"),
+    ("酷狗TOP500", "kg", "8888"), ("酷狗飙升榜", "kg", "6666"),
+    ("酷狗新歌榜", "kg", "74534"),
+    ("网易云热歌榜", "ne", "3778678"), ("网易云新歌榜", "ne", "3779629"),
+    ("网易云飙升榜", "ne", "19723756"), ("网易云原创榜", "ne", "2884035"),
+    ("咪咕热歌榜", "mg", "83048887"), ("咪咕新歌榜", "mg", "27553319"),
+    ("咪咕飙升榜", "mg", "83049116"), ("咪咕抖音热歌榜", "mg", "83049014"),
+)
+BANG_KIND_SOURCE = {"kw": "kuwo", "qq": "qq", "kg": "kugou", "ne": "netease", "mg": "migu"}
+BANG_KIND_LABEL = {"kw": "酷我音乐", "qq": "QQ音乐", "kg": "酷狗音乐",
+                   "ne": "网易云音乐", "mg": "咪咕音乐"}
+NE_SECTIONS = (("daily", "每日推荐"), ("daily30", "Daily30"), ("brush", "刷歌"),
+               ("playlists", "精选歌单"), ("ranks", "热门榜单"), ("new", "新歌首发"),
+               ("albums", "新碟上架"), ("singers", "热门歌手"), ("dj", "精选电台"),
+               ("styles", "曲风漫游"))
+NE_NEW_AREAS = (("0", "全部"), ("7", "华语"), ("96", "欧美"), ("8", "日本"), ("16", "韩国"))
+NE_ARTIST_CATS = ((1001, "华语男"), (1002, "华语女"), (1003, "华语组合"),
+                  (2001, "欧美男"), (2002, "欧美女"), (2003, "欧美组合"),
+                  (6001, "日本男"), (6002, "日本女"), (6003, "日本组合"),
+                  (7001, "韩国男"), (7002, "韩国女"), (7003, "韩国组合"),
+                  (4001, "其他男"), (4002, "其他女"), (4003, "其他组合"))
+NE_TAGS_FALLBACK = ("综艺", "流行", "怀旧", "清晨", "华语", "影视原声", "摇滚", "夜晚", "清新", "欧美",
+                    "ACG", "民谣", "学习", "浪漫", "日语", "电子", "韩语", "粤语", "伤感", "治愈",
+                    "说唱", "轻音乐", "古风", "爵士", "90后", "网络歌曲", "运动", "经典", "安静", "钢琴")
+CAT_CACHE_TTL = 21600       # 目录类缓存 6 小时
+CAT_BANG_TTL = 600          # 榜单歌曲缓存 10 分钟
+COLL_MAX = 100              # 合集详情最多列多少首
+_CAT_CACHE = {}
 
 # 插件 Platform.CHINA_IP_PREFIXES：每次请求随机注入国内出口 IP（绕过部分接口的地域限制）
 _CN_IP_PREFIXES = [
@@ -1085,6 +1138,197 @@ def _resolve_bilibili(song):
     return ""
 
 
+# ---------------- 无损 FLAC 优先（默认开启，可用 ext.lossless=0 关闭） ----------------
+
+def _probe_audio_kind(url, timeout=6):
+    """Range 取前 16 字节看魔数：fLaC=flac / ID3或0xFFFB=mp3 / 0xFFF1=AAC / ftyp=m4a"""
+    if not url:
+        return ""
+    try:
+        st, hd, body = _req(url, "GET", {"User-Agent": UA, "Range": "bytes=0-15"},
+                            timeout=timeout, read_limit=16)
+    except Exception:
+        return ""
+    if not body:
+        return ""
+    if body[:4] == b"fLaC":
+        return "flac"
+    if body[:3] == b"ID3" or (len(body) >= 2 and body[0] == 0xFF and (body[1] & 0x06) > 0):
+        return "mp3"
+    if len(body) >= 2 and body[0] == 0xFF and (body[1] & 0xF6) == 0xF0:
+        return "aac"
+    if len(body) >= 8 and body[4:8] == b"ftyp":
+        return "m4a"
+    return ""
+
+
+def _is_flac_url(url):
+    low = (url or "").lower()
+    return ".flac" in low or "format$flac" in low or "format=flac" in low
+
+
+def _looks_like_flac(url):
+    u = (url or "").strip()
+    if not u or not u.lower().startswith("http"):
+        return False
+    if _is_flac_url(u):
+        return True
+    if re.search(r"\.(?:mp3|m4a|aac|ogg|wma)(?:\?|$|&)", u.lower()):
+        return False
+    return _probe_audio_kind(u) == "flac"
+
+
+def _mcp_extract_url(text):
+    t = (text or "").strip()
+    if not t:
+        return ""
+    t = t.replace("\\/", "/")
+    if t.lower().startswith("http"):
+        return _clean_play_url(t.split()[0])
+    j = _json_loads(t)
+    if isinstance(j, dict):
+        data = j.get("data")
+        u = _first(j.get("url"))
+        if not u and isinstance(data, dict):
+            u = _first(data.get("url"))
+        if not u and isinstance(data, list) and data and isinstance(data[0], dict):
+            u = _first(data[0].get("url"))
+        if u.lower().startswith("http"):
+            return _clean_play_url(u)
+    m = re.search(r"https?://[^\s\"'<>]+?\.(?:flac|mp3|m4a|aac|ogg)(?:\?[^\s\"'<>]*)?", t, re.I)
+    return _clean_play_url(m.group(0)) if m else ""
+
+
+def _mcp_get(ep, referer, timeout=8):
+    """带节流的 mcp 解析接口 GET（同一时间只发一个，间隔 >=0.35s，降低 503 概率）"""
+    url = ep if ep.lower().startswith("http") else (MCP_BASE + ep.lstrip("/"))
+    with _MCP_LOCK:
+        wait = 0.35 - (time.time() - _MCP_LAST[0])
+        if wait > 0:
+            time.sleep(wait)
+        _MCP_LAST[0] = time.time()
+    st, hd, body = _req(url, "GET", {"Referer": referer, "Accept": "*/*"},
+                        timeout=timeout, read_limit=32768)
+    return st, (body or b"").decode("utf-8", "replace").strip()
+
+
+def _mcp_lossless(song):
+    """用插件里同一个 mcp 解析服务取无损档：wy.php / tx.php / kg.php，校验返回确实是 FLAC"""
+    src = song.get("source") or ""
+    sid = _first(song.get("id"))
+    if not sid:
+        return ""
+    q = quote(sid, safe="")
+    if src == "netease":
+        eps = ["wy.php?id=%s&type=flac&level=lossless" % q,
+               "wy.php?id=%s&type=flac" % q,
+               "wy.php?id=%s&level=lossless" % q]
+        ref = "http://music.163.com/"
+    elif src == "qq":
+        eps = ["tx.php?id=%s&level=lossless" % q,
+               "tx.php?id=%s&type=flac&level=lossless" % q]
+        ref = "https://y.qq.com/"
+    elif src == "kugou":
+        eps = ["kg.php?hash=%s&level=lossless" % q,
+               "kg.php?hash=%s&type=flac&level=lossless" % q,
+               "kg.php?hash=%s&type=flac" % q]
+        ref = "https://www.kugou.com/"
+    else:
+        return ""
+    for ep in eps:
+        for attempt in range(2):
+            try:
+                st, txt = _mcp_get(ep, ref)
+            except Exception:
+                st, txt = 0, ""
+            u = _mcp_extract_url(txt)
+            if u and _looks_like_flac(u):
+                return u
+            if st == 0 or st >= 500 or st == 429:
+                time.sleep(0.6)
+                continue
+            break
+    return ""
+
+
+def _resolve_kuwo_flac(song):
+    """酷我原生 flac 档：mobi.s br=flac，只接受 data.format == flac（不然酷我会降级成 AAC/MP3）"""
+    rid = _first(song.get("id"))
+    if not rid:
+        return ""
+    user = "C_APK_guanwang_%d" % (int(time.time() * 1000) * 1000000 + random.randint(0, 999999))
+    q = urlencode([("f", "web"), ("source", "kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk"),
+                   ("from", "PC"), ("type", "convert_url_with_sign"), ("br", "flac"),
+                   ("rid", rid), ("user", user)])
+    j = _get_json("https://mobi.kuwo.cn/mobi.s?" + q, {"Referer": "https://www.kuwo.cn/"}, timeout=8)
+    if not isinstance(j, dict):
+        return ""
+    d = j.get("data") or {}
+    if not isinstance(d, dict):
+        return ""
+    u = _clean_play_url(d.get("url"))
+    if u and (str(d.get("format") or "").lower() == "flac" or _is_flac_url(u)):
+        return u
+    return ""
+
+
+def _cross_lossless(song, exclude=None):
+    """本源无损不可用时，拿「歌名 歌手」去其它源找同曲再走无损解析（默认网易云优先）"""
+    title, artist = song.get("title") or "", song.get("artist") or ""
+    if not title:
+        return ""
+    kw = (title + " " + artist).strip()
+    for src in ("netease", "kugou", "qq"):
+        if src == exclude:
+            continue
+        try:
+            lst = _search_provider(src, kw, 6) or []
+        except Exception:
+            lst = []
+        cands = []
+        for c in lst:
+            sc = _match_score(title, artist, c)
+            # 1.0 = 歌名一致/包含 + 歌手匹配；避免把翻唱/钢琴版误当原曲播成 FLAC
+            if sc >= 1.0:
+                cands.append((sc, c))
+        cands.sort(key=lambda x: -x[0])
+        for _, c in cands[:2]:
+            try:
+                u = _mcp_lossless(c)
+            except Exception:
+                u = ""
+            if u:
+                return u
+    return ""
+
+
+def _resolve_lossless(song):
+    src = song.get("source") or ""
+    key = "%s|%s" % (src, song.get("id") or "")
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _LOSSY_CACHE.get(key)
+        if hit and now - hit[0] < LOSSY_CACHE_TTL:
+            return hit[1]
+    url = ""
+    if src in ("netease", "qq", "kugou"):
+        url = _mcp_lossless(song)
+    elif src == "kuwo":
+        try:
+            url = _resolve_kuwo_flac(song)
+        except Exception:
+            url = ""
+    if not url and _CFG_CROSS_LOSSLESS and src in ("netease", "qq", "kugou", "kuwo", "migu", "bilibili"):
+        url = _cross_lossless(song, exclude=src)
+    if url:
+        with _CACHE_LOCK:
+            _LOSSY_CACHE[key] = (now, url)
+            if len(_LOSSY_CACHE) > 200:
+                for k in sorted(_LOSSY_CACHE.keys(), key=lambda x: _LOSSY_CACHE[x][0])[:len(_LOSSY_CACHE) - 200]:
+                    _LOSSY_CACHE.pop(k, None)
+    return url
+
+
 def _resolve_own(song):
     src = song.get("source")
     try:
@@ -1264,7 +1508,14 @@ def _pick_fallback_candidates(song):
 
 
 def _resolve_play(song):
-    """插件 Platform.resolvePlay：本源 → 解析接口 → 跨源借链"""
+    """无损优先 → 本源原生 → 解析接口 → 跨源借链（找不到无损自动回退 MP3/AAC）"""
+    if _CFG_LOSSLESS:
+        try:
+            url = _resolve_lossless(song)
+        except Exception:
+            url = ""
+        if url:
+            return url
     url = _resolve_own(song)
     if url:
         return url
@@ -1294,6 +1545,22 @@ def _play_headers_for_source(source):
     if ref:
         h["Referer"] = ref
     return h
+
+
+def _play_headers_for_url(url, source):
+    """无损解析返回的直链可能来自别的站（如 QQ 歌解析成酷我 FLAC），按实际域名给 Referer"""
+    host = (urlparse(url or "").hostname or "").lower()
+    if "kuwo.cn" in host:
+        return {"User-Agent": UA, "Referer": "https://www.kuwo.cn/"}
+    if "126.net" in host or "163.com" in host:
+        return {"User-Agent": UA, "Referer": "http://music.163.com/"}
+    if "qq.com" in host:
+        return {"User-Agent": UA, "Referer": "https://y.qq.com/"}
+    if "migu.cn" in host:
+        return {"User-Agent": MIGU_UA, "Referer": "https://music.migu.cn/"}
+    if "bilibili" in host or "bilivideo" in host:
+        return {"User-Agent": UA, "Referer": "https://www.bilibili.com/"}
+    return _play_headers_for_source(source)
 
 
 # ============================ 歌词 ============================
@@ -1875,18 +2142,548 @@ _SEARCH_CACHE = {}
 _CACHE_LOCK = threading.Lock()
 
 
+# ==================== 分类 / 榜单：取数与卡片（独立实现） ====================
+
+def _cat_cached(key, ttl, loader):
+    now = time.time()
+    hit = _CAT_CACHE.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    try:
+        val = loader()
+    except Exception:
+        val = None
+    if val:
+        _CAT_CACHE[key] = (now + ttl, val)
+        if len(_CAT_CACHE) > 300:
+            old = sorted(_CAT_CACHE, key=lambda x: _CAT_CACHE[x][0])[:len(_CAT_CACHE) - 300]
+            for k in old:
+                _CAT_CACHE.pop(k, None)
+    return val or []
+
+
+def _https(u):
+    s = _first(u)
+    if s.startswith("//"):
+        return "https:" + s
+    if s.startswith("http://"):
+        return "https://" + s[7:]
+    return s
+
+
+def _cat_token(payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "mmc:" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _cat_detoken(tok):
+    try:
+        s = str(tok or "").strip()
+        if s.startswith("mmc:"):
+            s = s[4:]
+        s += "=" * (-len(s) % 4)
+        d = json.loads(base64.urlsafe_b64decode(s.encode("ascii")).decode("utf-8"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _xcard(kind, cid, title, cover, note="", extra=None):
+    """合集卡：歌单/榜单/专辑/歌手/电台/曲风/整榜连播"""
+    payload = {"k": kind, "i": str(cid or ""), "t": str(title or "未命名"),
+               "c": str(cover or "")}
+    if extra:
+        payload.update(extra)
+    return {
+        "vod_id": _cat_token(payload),
+        "vod_name": str(title or "未命名"),
+        "vod_pic": _https(cover),
+        "vod_remarks": str(note or ""),
+        "vod_actor": "",
+        "vod_content": "",
+        "vod_lang": "榜单" if kind == "bang" else "网易云",
+        "style": {"type": "rect"},
+    }
+
+
+def _ne_api(path, params=None):
+    q = urlencode([(k, v) for k, v in (params or {}).items() if v not in (None, "")])
+    url = "https://music.163.com" + path + (("?" + q) if q else "")
+    j = _get_json(url, {"Referer": "https://music.163.com/", "User-Agent": UA,
+                        "Cookie": "os=pc; appver=2.9.7"}, timeout=8)
+    return j if isinstance(j, dict) else {}
+
+
+def _ne_norm_song(raw):
+    if not isinstance(raw, dict):
+        return None
+    if isinstance(raw.get("mainSong"), dict):      # 电台节目包了一层 mainSong
+        raw = raw["mainSong"]
+    sid = _first(raw.get("id"))
+    title = _clean_text(raw.get("name"))
+    if not sid or not title:
+        return None
+    ar = raw.get("ar") or raw.get("artists") or []
+    if not ar and isinstance(raw.get("artist"), dict):
+        ar = [raw["artist"]]
+    names = []
+    for a in ar:
+        nm = _first(a.get("name")) if isinstance(a, dict) else ""
+        if nm and nm not in names:
+            names.append(nm)
+    al = raw.get("al") or raw.get("album") or {}
+    if not isinstance(al, dict):
+        al = {}
+    dur = _to_int(raw.get("dt"), _to_int(raw.get("duration")))
+    fee = _to_int(raw.get("fee"))
+    return {
+        "source": "netease", "id": sid, "title": title,
+        "artist": " / ".join(names), "album": _clean_text(al.get("name")),
+        "cover": _https(_first(al.get("picUrl"), raw.get("cover"))),
+        "duration": dur, "vip": fee != 0, "lyricId": sid, "uri": "",
+    }
+
+
+def _ne_norm_many(rows):
+    out, seen = [], set()
+    for x in rows or []:
+        it = _ne_norm_song(x)
+        if it and it["id"] not in seen:
+            seen.add(it["id"])
+            out.append(it)
+    return out
+
+
+def _ne_tags():
+    def load():
+        d = _ne_api("/api/playlist/catalogue")
+        names = []
+        for x in d.get("sub") or []:
+            nm = _first(x.get("name")) if isinstance(x, dict) else ""
+            if nm and nm not in names:
+                names.append(nm)
+        tags = ["全部"] + [n for n in names if n != "全部"]
+        return tags if len(tags) > 1 else list(NE_TAGS_FALLBACK)
+    return _cat_cached("ne:tags", CAT_CACHE_TTL, load) or list(NE_TAGS_FALLBACK)
+
+
+def _ne_charts():
+    def load():
+        d = _ne_api("/api/toplist/detail")
+        out = []
+        for x in d.get("list") or []:
+            if not isinstance(x, dict) or not x.get("id") or not x.get("name"):
+                continue
+            out.append({"id": str(x["id"]), "name": str(x["name"]),
+                        "cover": _https(_first(x.get("coverImgUrl"))),
+                        "note": str(x.get("updateFrequency") or "")})
+        return out
+    return _cat_cached("ne:charts", CAT_CACHE_TTL, load)
+
+
+def _ne_bang(pid, page=1):
+    key = ("ne", str(pid), int(page))
+
+    def load():
+        rows = []
+        for api in ("https://music.163.com/api/v6/playlist/detail?id=%s&n=1000" % pid,
+                    "https://music.163.com/api/playlist/detail?id=%s" % pid):
+            d = _get_json(api, {"Referer": "https://music.163.com/", "User-Agent": UA,
+                                "Cookie": "os=pc; appver=2.9.7"}, timeout=8)
+            if not isinstance(d, dict):
+                continue
+            rows = (((d.get("playlist") or {}).get("tracks")) or
+                    ((d.get("result") or {}).get("tracks")) or [])
+            if rows:
+                break
+        return _ne_norm_many(rows)
+
+    return _cat_cached(key, CAT_BANG_TTL, load)
+
+
+def _ne_daily_items(section, page=1):
+    day = time.strftime("%Y-%m-%d")
+    key = ("ne:daily", section, int(page), day)
+
+    def load():
+        charts = _ne_charts()
+        if not charts:
+            return []
+        seed = "%s:%s:%s" % (day, section, page)
+        rng = random.Random(hashlib.md5(seed.encode("utf-8")).hexdigest())
+        pool = list(charts)
+        rng.shuffle(pool)
+        picks = pool[:3] if section == "brush" else pool[:2]
+        songs = []
+        for c in picks:
+            songs.extend(_ne_bang(c["id"], 1))
+        rng2 = random.Random(hashlib.md5((seed + ":songs").encode("utf-8")).hexdigest())
+        rng2.shuffle(songs)
+        # 每日推荐/Daily30 是单页，刷歌可以多翻几页
+        return songs[:COLL_MAX if section == "brush" else PAGE_LIMIT - 1]
+
+    return _cat_cached(key, CAT_CACHE_TTL, load)
+
+
+def _bang_items(kind, bid, pg="1"):
+    """各平台榜单 → mymusic 统一歌曲结构；返回 (songs, more)"""
+    page = max(1, _to_int(pg, 1))
+    limit = PAGE_LIMIT
+    key = (kind, str(bid), page)
+    if kind == "ne":
+        return _ne_bang(bid, page), True
+    if kind == "kw":
+        def load():
+            url = ("https://wapi.kuwo.cn/api/www/bang/bang/musicList?" +
+                   urlencode({"bangId": bid, "pn": page, "rn": limit, "httpsStatus": 1}))
+            d = _get_json(url, {"Referer": "https://www.kuwo.cn/", "User-Agent": UA,
+                                "Cookie": "kw_token=abc"}, timeout=8)
+            rows = (((d or {}).get("data") or {}).get("musicList")) or []
+            out = []
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
+                rid = _first(x.get("musicrid")).replace("MUSIC_", "")
+                if not rid:
+                    continue
+                out.append({
+                    "source": "kuwo", "id": rid,
+                    "title": _clean_text(x.get("name")) or "未知歌曲",
+                    "artist": _clean_text(x.get("artist")),
+                    "album": _clean_text(x.get("album")),
+                    "cover": _https(_first(x.get("pic"), x.get("albumpic"))),
+                    "duration": _to_int(x.get("duration")) * 1000,
+                    "vip": False, "lyricId": rid, "uri": "",
+                })
+            return out
+        return _cat_cached(key, CAT_BANG_TTL, load), True
+    if kind == "qq":
+        def load():
+            body = {"comm": {"ct": 24, "cv": 0},
+                    "req_1": {"module": "musicToplist.ToplistInfoServer", "method": "GetDetail",
+                              "param": {"topId": _to_int(bid), "offset": (page - 1) * limit,
+                                        "num": limit}}}
+            d = _post_json("https://u.y.qq.com/cgi-bin/musicu.fcg", body,
+                           {"Referer": "https://y.qq.com/", "User-Agent": UA}, timeout=8)
+            rows = ((((d or {}).get("req_1") or {}).get("data") or {}).get("songInfoList")) or []
+            out = []
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
+                mid = _first(x.get("mid"))
+                if not mid:
+                    continue
+                al = x.get("album") or {}
+                am = _first(al.get("mid")) if isinstance(al, dict) else ""
+                cover = _first(x.get("cover")) or (
+                    "https://y.gtimg.cn/music/photo_new/T002R300x300M000%s.jpg" % am if am else "")
+                out.append({
+                    "source": "qq", "id": mid,
+                    "title": _clean_text(_first(x.get("name"), x.get("title"))) or "未知歌曲",
+                    "artist": _clean_text(" / ".join(
+                        str(a.get("name") or "") for a in (x.get("singer") or [])
+                        if isinstance(a, dict) and a.get("name"))),
+                    "album": _clean_text(al.get("name")) if isinstance(al, dict) else "",
+                    "cover": _https(cover), "duration": _to_int(x.get("interval")) * 1000,
+                    "vip": bool(((x.get("pay") or {}).get("pay_play")) if isinstance(x.get("pay"), dict) else 0),
+                    "lyricId": str(x.get("id") or ""), "uri": "",
+                })
+            return out
+        return _cat_cached(key, CAT_BANG_TTL, load), True
+    if kind == "kg":
+        def load():
+            url = ("https://mobiles.kugou.com/api/v3/rank/song?" +
+                   urlencode({"rankid": bid, "page": page, "pagesize": limit}))
+            d = _get_json(url, {"Referer": "https://www.kugou.com/", "User-Agent": UA}, timeout=8)
+            rows = (((d or {}).get("data") or {}).get("info")) or []
+            out = []
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
+                h = _first(x.get("hash")).upper()
+                if not h:
+                    continue
+                fn = str(x.get("filename") or "")
+                title = _clean_text(_first(x.get("songname"))) or _clean_text(fn.partition(" - ")[2] or fn)
+                if not title:
+                    continue
+                names = [str(a.get("author_name") or "") for a in (x.get("authors") or [])
+                         if isinstance(a, dict) and a.get("author_name")]
+                pic = str(x.get("album_sizable_cover") or "").replace("{size}", "500")
+                out.append({
+                    "source": "kugou", "id": h, "title": title,
+                    "artist": _clean_text(" / ".join(names)) or _clean_text(fn.partition(" - ")[0]),
+                    "album": "", "cover": _https(pic),
+                    "duration": _to_int(x.get("duration")) * 1000,
+                    "vip": False, "lyricId": h, "uri": "",
+                })
+            return out
+        total = 0
+        try:
+            url0 = ("https://mobiles.kugou.com/api/v3/rank/song?" +
+                    urlencode({"rankid": bid, "page": page, "pagesize": limit}))
+            dd = _get_json(url0, {"Referer": "https://www.kugou.com/", "User-Agent": UA}, timeout=8)
+            total = _to_int(((dd or {}).get("data") or {}).get("total"))
+        except Exception:
+            pass
+        return _cat_cached(key, CAT_BANG_TTL, load), bool(total and page * limit < total)
+    if kind == "mg":
+        def load():
+            url = ("https://app.c.nf.migu.cn/bmw/rank/rank-info/v1.0?" +
+                   urlencode({"rankId": bid, "pageNo": page, "pageSize": limit}))
+            d = _get_json(url, {"Referer": "https://m.music.migu.cn/", "User-Agent": UA}, timeout=8)
+            rows = (((d or {}).get("data") or {}).get("contents")) or []
+            out = []
+            for x in rows:
+                if not isinstance(x, dict):
+                    continue
+                cid = _first(x.get("resId"))
+                if not cid:
+                    continue
+                sd = x.get("songData")
+                if isinstance(sd, str):
+                    sd = _json_loads(sd)
+                if not isinstance(sd, dict):
+                    sd = {}
+                sid = "|".join([cid, _first(x.get("resType")) or "2",
+                                _first(x.get("copyrightId"), sd.get("copyrightId")),
+                                _first(x.get("songId"), sd.get("songId")),
+                                _first(sd.get("albumId"))])
+                out.append({
+                    "source": "migu", "id": sid,
+                    "title": _clean_text(_first(x.get("txt"), sd.get("songName"))) or "未知歌曲",
+                    "artist": _clean_text(x.get("txt2")),
+                    "album": _clean_text(sd.get("album")),
+                    "cover": _https(_first(x.get("img"), sd.get("img1"))),
+                    "duration": _to_int(sd.get("duration")) * 1000,
+                    "vip": bool(x.get("vip")), "lyricId": cid, "uri": "",
+                })
+            return out
+        return _cat_cached(key, CAT_BANG_TTL, load), True
+    return [], False
+
+
+def _cat_page(cards, pg, more=False, presliced=False, limit=PAGE_LIMIT):
+    page = max(1, _to_int(pg, 1))
+    cards = list(cards or [])
+    if presliced:
+        return {
+            "list": cards[:limit], "page": page,
+            "pagecount": page + 1 if more else page,
+            "limit": limit,
+            "total": page * limit if more else (page - 1) * limit + len(cards),
+        }
+    start = (page - 1) * limit
+    pages = max(1, (len(cards) + limit - 1) // limit)
+    return {
+        "list": cards[start:start + limit], "page": page,
+        "pagecount": page + 1 if more and page >= pages else pages,
+        "limit": limit, "total": len(cards),
+    }
+
+
+def _ne_section(section, pg, extend):
+    page = max(1, _to_int(pg, 1))
+    ext = extend if isinstance(extend, dict) else {}
+    limit = PAGE_LIMIT
+    if section in ("daily", "daily30", "brush"):
+        songs = _ne_daily_items(section, page)
+        cards = []
+        if songs:
+            label = {"daily": "今日推荐 · 一起听", "daily30": "Daily30 · 一起听",
+                     "brush": "刷歌 · 本批一起听"}[section]
+            cards.append(_xcard("dailyset", "%s:%s" % (section, page), label,
+                                songs[0].get("cover") or "",
+                                "%d 首 · 连续播放" % len(songs),
+                                extra={"sec": section, "pg": page}))
+        cards.extend(_card(s) for s in songs)
+        return _cat_page(cards, page, section == "brush" and len(songs) >= COLL_MAX)
+    if section == "playlists":
+        tag = _first(ext.get("tag")) or "全部"
+        d = _ne_api("/api/playlist/list", {"cat": tag, "order": "hot",
+                                           "offset": (page - 1) * limit,
+                                           "limit": limit, "total": "true"})
+        rows = d.get("playlists") or []
+        cards = []
+        for x in rows:
+            if not isinstance(x, dict) or not x.get("id"):
+                continue
+            creator = x.get("creator") or {}
+            who = _first(creator.get("nickname")) if isinstance(creator, dict) else ""
+            note = (who + " · " + str(x.get("trackCount") or "") + "首")[:30]
+            cards.append(_xcard("playlist", x.get("id"), x.get("name"),
+                                x.get("coverImgUrl"), note))
+        return _cat_page(cards, page, bool(d.get("more")) or len(rows) >= limit, presliced=True)
+    if section == "ranks":
+        charts = _ne_charts()
+        cards = [_xcard("rank", c["id"], c["name"], c["cover"], c["note"]) for c in charts]
+        return _cat_page(cards, page, page * limit < len(charts))
+    if section == "new":
+        area = _first(ext.get("newArea")) or "0"
+        songs = _cat_cached("ne:new:" + area, CAT_CACHE_TTL, lambda: _ne_norm_many(
+            _ne_api("/api/v1/discovery/new/songs", {"areaId": area, "total": "true"}).get("data")))
+        return _cat_page([_card(s) for s in songs], page, page * limit < len(songs))
+    if section == "albums":
+        d = _ne_api("/api/album/new", {"limit": limit, "offset": (page - 1) * limit, "area": "ALL"})
+        rows = d.get("albums") or []
+        cards = []
+        for x in rows:
+            if not isinstance(x, dict) or not x.get("id"):
+                continue
+            artist = x.get("artist") or {}
+            who = _first(artist.get("name")) if isinstance(artist, dict) else ""
+            cards.append(_xcard("album", x.get("id"), x.get("name"), x.get("picUrl"), who[:24]))
+        total = _to_int(d.get("total"))
+        more = (page * limit < total) if total else len(rows) >= limit
+        return _cat_page(cards, page, more, presliced=True)
+    if section == "singers":
+        cat = _to_int(ext.get("artistCat"), 1001)
+        d = _ne_api("/api/artist/list", {"categoryCode": cat, "initial": -1,
+                                         "offset": (page - 1) * limit, "limit": limit})
+        rows = d.get("artists") or []
+        cards = []
+        for x in rows:
+            if not isinstance(x, dict) or not x.get("id"):
+                continue
+            note = ("%s 首歌曲" % x.get("musicSize")) if x.get("musicSize") else "网易云歌手"
+            cards.append(_xcard("singer", x.get("id"), x.get("name"),
+                                x.get("picUrl") or x.get("img1v1Url"), note))
+        return _cat_page(cards, page, bool(d.get("more")) or len(rows) >= limit, presliced=True)
+    if section == "dj":
+        def load():
+            d = _ne_api("/api/djradio/recommend/v1")
+            out = []
+            for x in d.get("djRadios") or []:
+                if not isinstance(x, dict) or not x.get("id"):
+                    continue
+                dj = x.get("dj") or {}
+                who = _first(dj.get("nickname")) if isinstance(dj, dict) else ""
+                out.append(_xcard("dj", x.get("id"), x.get("name"), x.get("picUrl"),
+                                  ("DJ · " + who)[:26]))
+            return out
+        cards = _cat_cached("ne:dj", CAT_CACHE_TTL, load)
+        return _cat_page(cards, page, page * limit < len(cards))
+    if section == "styles":
+        def load():
+            d = _ne_api("/api/tag/list/get")
+            out, seen = [], set()
+
+            def walk(rows, depth):
+                if depth > 2 or not isinstance(rows, list):
+                    return
+                for x in rows:
+                    if not isinstance(x, dict):
+                        continue
+                    tid = _first(x.get("tagId"))
+                    nm = _first(x.get("tagName"))
+                    if tid and nm and tid not in seen:
+                        seen.add(tid)
+                        out.append(_xcard("style", tid, nm, x.get("picUrl"), "曲风漫游"))
+                    walk(x.get("childrenTags"), depth + 1)
+
+            walk(d.get("data"), 0)
+            return out
+        cards = _cat_cached("ne:styles", CAT_CACHE_TTL, load)
+        return _cat_page(cards, page, page * limit < len(cards))
+    raise RuntimeError("网易云分区 %s 不存在" % section)
+
+
+def _collection_detail(payload):
+    """合集卡 → 多集详情（点单集播放 / 壳的「播放全部」连播）"""
+    kind = str(payload.get("k") or "")
+    cid = str(payload.get("i") or "")
+    title = str(payload.get("t") or "音乐合集")
+    cover = str(payload.get("c") or "")
+    if kind == "bang":
+        src = str(payload.get("src") or "")
+        bid = str(payload.get("bid") or cid)
+        songs = []
+        for p in range(1, 4):
+            got, _ = _bang_items(src, bid, p)
+            songs.extend(got)
+            if not got:
+                break
+    elif kind in ("playlist", "rank"):
+        songs = _ne_bang(cid, 1)
+    elif kind == "album":
+        d = _ne_api("/api/v1/album/" + quote(cid))
+        songs = _ne_norm_many(d.get("songs"))
+        al = d.get("album") or {}
+        title = _first(al.get("name"), title)
+        cover = _first(al.get("picUrl"), cover)
+    elif kind == "singer":
+        d = _ne_api("/api/artist/" + quote(cid))
+        songs = _ne_norm_many(d.get("hotSongs"))
+        title = _first((d.get("artist") or {}).get("name"), title)
+    elif kind == "dj":
+        d = _ne_api("/api/dj/program/byradio", {"radioId": cid, "offset": 0,
+                                                "limit": COLL_MAX, "asc": "false"})
+        songs = _ne_norm_many(d.get("programs"))
+    elif kind == "style":
+        d = _ne_api("/api/style-tag/home/song", {"tagId": cid, "size": COLL_MAX,
+                                                 "cursor": 0, "sort": 0})
+        songs = _ne_norm_many((d.get("data") or {}).get("songs"))
+    elif kind == "dailyset":
+        songs = _ne_daily_items(str(payload.get("sec") or "daily"),
+                                _to_int(payload.get("pg"), 1))
+    else:
+        raise RuntimeError("未知的合集类型：%s" % kind)
+    eps, seen = [], set()
+    for s in songs:
+        sid = str(s.get("id") or "")
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        name = re.sub(r"[$#\r\n]", " ", "%03d. %s - %s" % (
+            len(eps) + 1, s.get("title") or "未知歌曲", s.get("artist") or ""))[:80]
+        eps.append(name + "$" + _token(s))
+        if len(eps) >= COLL_MAX:
+            break
+    if not eps:
+        raise RuntimeError("该合集没有可用歌曲")
+    return {
+        "vod_id": _cat_token(payload), "vod_name": title, "vod_pic": _https(cover),
+        "vod_type": "音乐合集", "vod_remarks": "%d 首" % len(eps), "vod_actor": "",
+        "vod_content": "共 %d 首，点单集播放或用「播放全部」连播" % len(eps),
+        "vod_play_from": "音乐合集", "vod_play_url": "#".join(eps),
+    }
+
+
 # ============================ FongMi Spider ============================
 
 class Spider(BaseSpider):
 
     def init(self, extend=""):
+        global _CFG_LOSSLESS, _CFG_CROSS_LOSSLESS, MCP_BASE
         self.extend = extend or ""
+        _CFG_LOSSLESS = True
+        _CFG_CROSS_LOSSLESS = True
+        cfg = {}
+        if isinstance(extend, dict):
+            cfg = extend
+        elif isinstance(extend, str) and extend.strip():
+            try:
+                d = json.loads(extend)
+                if isinstance(d, dict):
+                    cfg = d
+            except Exception:
+                cfg = {}
+        if isinstance(cfg, dict):
+            v = cfg.get("lossless", cfg.get("flac", "1"))
+            _CFG_LOSSLESS = str(v).strip().lower() not in ("0", "false", "off", "no", "关")
+            v2 = cfg.get("lossless_cross", cfg.get("cross", "1"))
+            _CFG_CROSS_LOSSLESS = str(v2).strip().lower() not in ("0", "false", "off", "no", "关")
+            base = _first(cfg.get("mcp_base"), cfg.get("mcp"))
+            if base:
+                MCP_BASE = base if base.endswith("/") else base + "/"
         return None
 
     def destroy(self):
         global _BILI_COOKIE
         with _CACHE_LOCK:
             _SEARCH_CACHE.clear()
+            _LOSSY_CACHE.clear()
+            _CAT_CACHE.clear()
         _BILI_COOKIE = ""
         return None
 
@@ -1896,28 +2693,69 @@ class Spider(BaseSpider):
     # ---------- 首页 / 分类 ----------
 
     def homeContent(self, filter=False):
-        classes = [{"type_id": kw, "type_name": kw} for kw in HOT_KEYWORDS]
+        # 网易云分区（各自带筛选）+ 各平台榜单 + 热词搜索
+        classes = [{"type_id": "ne@" + s, "type_name": nm} for s, nm in NE_SECTIONS]
+        for kind in ("ne", "qq", "kw", "kg", "mg"):
+            classes.append({"type_id": kind, "type_name": BANG_KIND_LABEL[kind] + "榜单"})
+        classes.append({"type_id": "hot", "type_name": "热词搜索"})
+        filters = {
+            "ne@playlists": [{"key": "tag", "name": "歌单分类",
+                              "value": [{"n": t, "v": "" if t == "全部" else t} for t in _ne_tags()]}],
+            "ne@new": [{"key": "newArea", "name": "新歌地区",
+                        "value": [{"n": n, "v": v} for v, n in NE_NEW_AREAS]}],
+            "ne@singers": [{"key": "artistCat", "name": "歌手分类",
+                            "value": [{"n": n, "v": str(v)} for v, n in NE_ARTIST_CATS]}],
+        }
+        for kind in ("ne", "qq", "kw", "kg", "mg"):
+            prefix = {"ne": "网易云", "qq": "QQ", "kw": "酷我", "kg": "酷狗", "mg": "咪咕"}[kind]
+            values = [{"n": name[len(prefix):] if name.startswith(prefix) else name, "v": bid}
+                      for name, k, bid in HOME_LISTS if k == kind]
+            if values:
+                filters[kind] = [{"key": "bang", "name": "榜单", "value": values}]
         src_values = [{"n": "全部", "v": ""}] + [
             {"n": SOURCE_LABEL[s], "v": s} for s in SEARCH_ORDER
         ]
-        filters = {kw: [{"key": "source", "name": "音源", "value": src_values}] for kw in HOT_KEYWORDS}
+        filters["hot"] = [
+            {"key": "word", "name": "热词", "value": [{"n": k, "v": k} for k in HOT_KEYWORDS]},
+            {"key": "source", "name": "音源", "value": src_values},
+        ]
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
         return {"list": []}
 
     def categoryContent(self, tid, pg="1", filter=False, extend=None):
-        kw = str(tid or "").strip()
-        src = ""
-        if isinstance(extend, dict):
-            src = str(extend.get("source") or "").strip()
-        elif isinstance(extend, str) and extend.strip():
+        tid = str(tid or "").strip()
+        ext = extend
+        if not isinstance(ext, dict):
             try:
-                d = json.loads(extend)
-                if isinstance(d, dict):
-                    src = str(d.get("source") or "").strip()
+                ext = json.loads(extend) if isinstance(extend, str) and extend.strip() else {}
             except Exception:
-                src = ""
+                ext = {}
+        ext = ext or {}
+        if tid.startswith("ne@"):
+            return _ne_section(tid[3:], pg, ext)
+        if tid in BANG_KIND_SOURCE:
+            bid = _first(ext.get("bang"))
+            if not bid:
+                bid = next((str(b) for n, k, b in HOME_LISTS if k == tid), "")
+            if not bid:
+                raise RuntimeError("分类 %s 没有可用榜单" % tid)
+            page = max(1, _to_int(pg, 1))
+            songs, more = _bang_items(tid, bid, page)
+            cards = []
+            if page == 1:
+                name = next((n for n, k, b in HOME_LISTS if k == tid and str(b) == str(bid)), "榜单")
+                first_cover = next((s.get("cover") for s in songs if s.get("cover")), "")
+                cards.append(_xcard("bang", bid, "▶ 播放全部 · " + name, first_cover,
+                                    "整榜连播", extra={"src": tid, "bid": str(bid)}))
+            cards.extend(_card(s) for s in songs)
+            return _cat_page(cards, page, more, presliced=True)
+        # 热词搜索：tid=hot 时用筛选 word 选词；旧的「热词直接当分类」继续兼容
+        kw = tid
+        if tid == "hot":
+            kw = _first(ext.get("word")) or HOT_KEYWORDS[0]
+        src = _first(ext.get("source"))
         sources = [src] if src in SEARCH_ORDER else None
         items = _search_all(kw, sources, PER_SOURCE) if kw else []
         return self._page_of([_card(s) for s in items], pg)
@@ -1958,6 +2796,11 @@ class Spider(BaseSpider):
         ids = ids or []
         out = []
         for vid in ids:
+            if str(vid).startswith("mmc:"):
+                payload = _cat_detoken(vid)
+                if payload:
+                    out.append(_collection_detail(payload))
+                continue
             song = _detoken(vid)
             if not song:
                 continue
@@ -1970,8 +2813,10 @@ class Spider(BaseSpider):
             if song.get("duration"):
                 lines.append("时长：" + _fmt_duration(song["duration"]))
             lines.append("音源：" + label)
+            if _CFG_LOSSLESS:
+                lines.append("音质：FLAC 无损优先（无无损资源时自动回退 MP3/AAC）")
             if song.get("vip"):
-                lines.append("标记：VIP（可能需要会员，取流会自动走兜底）")
+                lines.append("标记：VIP（可能需要会员，取流会自动走无损解析/兜底）")
             out.append({
                 "vod_id": vid,
                 "vod_name": song.get("title") or "未知歌曲",
@@ -2003,7 +2848,7 @@ class Spider(BaseSpider):
             "parse": 0,
             "playUrl": "",
             "url": url,
-            "header": _play_headers_for_source(song.get("source")),
+            "header": _play_headers_for_url(url, song.get("source")),
             "pic": song.get("cover") or "",
             "lrc": lrc,
             "lyric": lrc,
