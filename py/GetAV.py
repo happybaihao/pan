@@ -467,8 +467,12 @@ def _play_url(url):
     url = _text(url)
     if not url:
         return ""
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("/"):
+        url = HOST.rstrip("/") + url
     if "/index.txt" in url:
-        return url.replace("/index.txt", "/index.m3u8")
+        url = url.replace("/index.txt", "/index.m3u8")
     return url
 
 def _sources_of(movie, slug):
@@ -7568,6 +7572,10 @@ class Spider(object):
         pid = _text(ids[0]) if isinstance(ids, (list, tuple)) and ids else _text(ids)
 
         try:
+            if pid.startswith((PAN115_DIR_PREFIX, PAN6_BROWSE_PREFIX,
+                               GY_DIR_PREFIX, PP_DIR_PREFIX)):
+                return {"parse": 0, "jx": 0, "url": "", "header": header,
+                        "msg": "这是网盘目录，点进去选中文件再播放"}
             if (pid.startswith(OFF_PREFIX_6PAN) or pid.startswith("pan6off:")
                     or pid.startswith(PAN6_FILE_PREFIX)):
                 if self.p6 is None:
@@ -7575,7 +7583,8 @@ class Spider(object):
                             "msg": "6盘 未初始化"}
                 return self.p6.playerContent(flag, ids, vipFlags)
             if (pid.startswith(OFF_PREFIX_115) or pid.startswith("115off:")
-                    or pid.startswith(PAN115_FILE_PREFIX)):
+                    or pid.startswith(PAN115_FILE_PREFIX)
+                    or pid.startswith(PAN115_BFILE_PREFIX)):
                 if self.p115 is None:
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
                             "msg": "115盘 未初始化"}
@@ -7595,6 +7604,12 @@ class Spider(object):
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
                             "msg": "光鸭磁力解码失败"}
                 return self.pgy.submit_and_play(magnet)
+            if pid.startswith(GY_BFILE_PREFIX):
+                if self.pgy is None:
+                    return {"parse": 0, "jx": 0, "url": "", "header": header,
+                            "msg": "光鸭盘 未初始化"}
+                return self.pgy.play_file(
+                    pid[len(GY_BFILE_PREFIX):].strip(), readonly=True)
             if pid.startswith(GY_FILE_PREFIX):
                 if self.pgy is None:
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
@@ -7712,8 +7727,14 @@ class Spider(object):
                     "header": header, "msg": "该影片暂时没有可用线路"}
 
         url = _play_url(src.get("url"))
-        return {"parse": 0, "jx": 0, "playUrl": "", "url": url,
-                "header": header, "format": "application/x-mpegURL"}
+        if not url:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": "",
+                    "header": header, "msg": "这条线路没取到播放地址"}
+        out = {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+               "header": header}
+        if ".m3u8" in url.lower():
+            out["format"] = "application/x-mpegURL"
+        return out
 
     def localProxy(self, param):
         if isinstance(param, str):

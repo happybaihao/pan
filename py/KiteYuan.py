@@ -7796,6 +7796,13 @@ class Spider(object):
             else _text(ids)
 
         try:
+            if pid.startswith(KY_KW_PREFIX):
+                return {"parse": 0, "jx": 0, "url": "", "header": header,
+                        "msg": "这是搜索词入口，点进去选片再播放"}
+            if pid.startswith((PAN115_DIR_PREFIX, PAN6_BROWSE_PREFIX,
+                               GY_DIR_PREFIX, PP_DIR_PREFIX)):
+                return {"parse": 0, "jx": 0, "url": "", "header": header,
+                        "msg": "这是网盘目录，点进去选中文件再播放"}
             if (pid.startswith(OFF_PREFIX_6PAN) or pid.startswith("pan6off:")
                     or pid.startswith(PAN6_FILE_PREFIX)):
                 if self.p6 is None:
@@ -7803,7 +7810,8 @@ class Spider(object):
                             "msg": "6盘 未初始化"}
                 return self.p6.playerContent(flag, ids, vipFlags)
             if (pid.startswith(OFF_PREFIX_115) or pid.startswith("115off:")
-                    or pid.startswith(PAN115_FILE_PREFIX)):
+                    or pid.startswith(PAN115_FILE_PREFIX)
+                    or pid.startswith(PAN115_BFILE_PREFIX)):
                 if self.p115 is None:
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
                             "msg": "115盘 未初始化"}
@@ -7823,6 +7831,12 @@ class Spider(object):
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
                             "msg": "光鸭磁力解码失败"}
                 return self.pgy.submit_and_play(magnet)
+            if pid.startswith(GY_BFILE_PREFIX):
+                if self.pgy is None:
+                    return {"parse": 0, "jx": 0, "url": "", "header": header,
+                            "msg": "光鸭盘 未初始化"}
+                return self.pgy.play_file(
+                    pid[len(GY_BFILE_PREFIX):].strip(), readonly=True)
             if pid.startswith(GY_FILE_PREFIX):
                 if self.pgy is None:
                     return {"parse": 0, "jx": 0, "url": "", "header": header,
