@@ -5270,6 +5270,29 @@ class PanPikpakSpider:
         m = re.search(r"btih:([A-Za-z0-9]+)", str(magnet or ""), re.I)
         return (m.group(1) if m else "").lower()
 
+    @staticmethod
+    def _magnet_name(magnet):
+        """云下载提交时必须带非空 name，否则 PikPak 直接回 Name is required。
+        优先取磁力里的 dn（显示名），没有就用 btih 前 40 位当名字。"""
+        m = str(magnet or "")
+        try:
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(m).query)
+            dn = (qs.get("dn") or [""])[0].strip()
+        except Exception:
+            dn = ""
+        if not dn:
+            try:
+                m2 = re.search(r"[?&]dn=([^&]+)", m, re.I)
+                if m2:
+                    dn = urllib.parse.unquote(m2.group(1)).strip()
+            except Exception:
+                dn = ""
+        if not dn:
+            ih = PanPikpakSpider._magnet_hash(m)
+            dn = ("magnet_" + ih[:16]) if ih else "magnet_file"
+        return dn[:200]
+
     def _api_req(self, url, method="GET", body=None, token="", captcha=""):
         headers = {"User-Agent": self._ua, "X-Client-ID": PK_CLIENT_ID,
                    "X-Device-ID": self.device,
@@ -5456,7 +5479,9 @@ class PanPikpakSpider:
         if not tok:
             raise ValueError("未配置 PikPak 账号")
         body = json.dumps({
-            "kind": "drive#file", "name": "", "parent_id": "",
+            "kind": "drive#file", "name": self._magnet_name(magnet),
+            "upload_type": "UPLOAD_TYPE_URL", "parent_id": "",
+            "url": {"url": magnet},
             "params": {"predict_speed": "NORMAL",
                        "with_thumbnail": "true",
                        "url": magnet}}).encode()
