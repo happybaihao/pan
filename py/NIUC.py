@@ -3935,7 +3935,7 @@ PK_FILE_PREFIX = "pkf:"
 PK_LAZY_PREFIX = "pks:"
 PK_OFFLINE_PREFIX = "pkoff:"
 PK_OFFLINE_REDIRECT = "xlaccsdk01://callback?login_type=bind&state="
-PK_CLIENT_SECRET = "X0b0Q4LkwdGLnMVY"
+PK_CLIENT_SECRET = "dbw2OtmVEeuUvIptb1Coyg"
 PK_LINK_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:mypikpak\.com|mypikpak\.net|pikpak\.com)"
     r"/s/([A-Za-z0-9_\-]{5,})(?:\?([^\s\"'<>）)】]*))?", re.I)
@@ -4628,6 +4628,7 @@ class PanPikpakSpider:
         self.pikpak_proxy = ""
         self._opener = None
         self.device = hashlib.md5(b"niuc-pikpak-share").hexdigest()
+        self.uid = ""
         self.token = ""
         self._ua = self._build_ua()
         self._pass_tokens = {}
@@ -4857,12 +4858,40 @@ class PanPikpakSpider:
                 "clientid/%s clientversion/%s action_type/ "
                 "networktype/WIFI sessionid/ deviceid/%s "
                 "providername/NONE devicesign/%s refresh_token/ "
-                "sdkversion/2.0.6.206003 datetime/%d usrno/ "
+                "sdkversion/2.0.6.206003 datetime/%d usrno/%s "
                 "appname/android-%s session_origin/ grant_type/ appid/ "
                 "clientip/ devicename/Xiaomi_M2004j7ac osversion/13 "
                 "platformversion/10 accessmode/ devicemodel/M2004J7AC"
                 % (PK_PACKAGE, PK_VERSION, PK_CLIENT_ID, PK_VERSION,
-                   self.device, sign, int(time.time() * 1000), PK_PACKAGE))
+                   self.device, sign, int(time.time() * 1000),
+                   self.uid or "", PK_PACKAGE))
+
+    @staticmethod
+    def _jwt_sub(tok):
+        """从 access_token（JWT）里兜底取用户 id（sub）。取不到返回空串。"""
+        try:
+            p = str(tok or "").split(".")[1]
+            p += "=" * (-len(p) % 4)
+            d = json.loads(base64.urlsafe_b64decode(
+                p.encode("ascii")).decode("utf-8", "ignore"))
+            return str(d.get("sub") or d.get("user_id") or "").strip()
+        except Exception:
+            return ""
+
+    def _set_identity(self, j=None):
+        """记下登录用户 id（sub/uid）。PikPak 的验证码是绑定用户的：
+        captcha/init 的 meta.user_id 和 UA 里的 usrno/ 必须带上它，
+        否则拿到的是匿名验证码，带着 Bearer 调 /drive/v1/files 会被判
+        "Verification code is invalid"（GetAV 能过就是因为传了 uid）。"""
+        j = j or {}
+        uid = str(j.get("sub") or j.get("user_id") or "").strip()
+        if not uid:
+            uid = self._jwt_sub(self.access_token) or self._jwt_sub(self.raw_token)
+        if uid and uid != self.uid:
+            self.uid = uid
+            self._ua = self._build_ua()
+            with self._lock:
+                self._api_caps.clear()
 
     @staticmethod
     def _clone_req(req):
@@ -5323,8 +5352,11 @@ class PanPikpakSpider:
         for a in PK_ALGOS:
             s = hashlib.md5((s + a).encode()).hexdigest()
         meta = {"client_version": PK_VERSION, "package_name": PK_PACKAGE,
-                "user_id": "", "timestamp": ts, "captcha_sign": "1." + s,
-                "username": user}
+                "user_id": "", "timestamp": ts, "captcha_sign": "1." + s}
+        if "@" in user:
+            meta["email"] = user
+        else:
+            meta["username"] = user
         redirect = PK_OFFLINE_REDIRECT + ts
         cap = ""
         try:
@@ -5366,6 +5398,7 @@ class PanPikpakSpider:
                 self._save_rt_cache()
             self.token_exp = time.time() + int(
                 (j or {}).get("expires_in") or 7200)
+        self._set_identity(j)
         return tok
 
     def _refresh_access(self):
@@ -5387,6 +5420,7 @@ class PanPikpakSpider:
                     self._save_rt_cache()
                 self.token_exp = time.time() + int(
                     (j or {}).get("expires_in") or 7200)
+            self._set_identity(j)
         else:
             self._last_refresh_err = (
                 (j or {}).get("error_description")
@@ -5411,6 +5445,7 @@ class PanPikpakSpider:
             with self._lock:
                 self.access_token = self.raw_token
                 self.token_exp = time.time() + 1800
+            self._set_identity({})
             return self.access_token
         if self.offline_user and self.offline_pass:
             return self._signin()
@@ -5436,7 +5471,8 @@ class PanPikpakSpider:
             "action": action, "captcha_token": "",
             "client_id": PK_CLIENT_ID, "device_id": self.device,
             "meta": {"client_version": PK_VERSION,
-                     "package_name": PK_PACKAGE, "user_id": "",
+                     "package_name": PK_PACKAGE,
+                     "user_id": self.uid or "",
                      "timestamp": ts, "captcha_sign": "1." + s}}).encode()
         try:
             j = self._api_req(PK_API_USER + "/v1/shield/captcha/init",
@@ -5480,11 +5516,9 @@ class PanPikpakSpider:
             raise ValueError("未配置 PikPak 账号")
         body = json.dumps({
             "kind": "drive#file", "name": self._magnet_name(magnet),
-            "upload_type": "UPLOAD_TYPE_URL", "parent_id": "",
+            "upload_type": "UPLOAD_TYPE_URL", "parent_id": None,
             "url": {"url": magnet},
-            "params": {"predict_speed": "NORMAL",
-                       "with_thumbnail": "true",
-                       "url": magnet}}).encode()
+            "folder_type": "DOWNLOAD"}).encode()
         url = PK_API_DRIVE + "/drive/v1/files"
         j = self._offline_req(url, "POST", body, tok)
         tid = (j or {}).get("id") or (j or {}).get("task_id") or ""
