@@ -1149,6 +1149,46 @@ def _safe_int(v, default=0):
             return int(str(v or "").strip() or default)
         except Exception:
             return default
+PAN6_B64_TAG = "b64:"
+
+
+def _pan6_pid(identity, path):
+    ident = str(identity or "")
+    p = str(path or "")
+    if "$" in (ident + p) or "#" in (ident + p):
+        try:
+            raw = (ident + "\n" + p).encode("utf-8")
+            return PAN6_FILE_PREFIX + PAN6_B64_TAG + base64.b64encode(
+                raw).decode("ascii")
+        except Exception:
+            pass
+    return "%s%s|%s" % (PAN6_FILE_PREFIX, ident, p)
+
+
+def _pan6_parts(rest):
+    rest = str(rest or "")
+    if rest.startswith(PAN6_B64_TAG):
+        try:
+            raw = base64.b64decode(
+                rest[len(PAN6_B64_TAG):].encode("ascii")).decode("utf-8")
+            ident, _, path = raw.partition("\n")
+            return ident, path
+        except Exception:
+            return "", ""
+    if "|" in rest:
+        ident, _, path = rest.partition("|")
+        return ident, path
+    ident, _, path = rest.partition("#")
+    return ident, path
+
+
+def _ep_name(raw, default="播放"):
+    s = str(raw or "")
+    s = "".join(" " if c in "$#&?=:|\\/\n\r\t" else c for c in s)
+    s = " ".join(s.split())[:60]
+    return s or default
+
+
 def _format_size(size):
     try:
         n = float(size or 0)
@@ -1452,8 +1492,7 @@ class Pan6Spider:
                     "vod_remarks": "目录", "vod_tag": "folder", "ratio": 1.33,
                 })
             elif self.isVideoFormat(name):
-                vid = "%s%s#%s" % (PAN6_FILE_PREFIX, c.get("identity") or "",
-                    cpath)
+                vid = _pan6_pid(c.get("identity"), cpath)
                 if vid in seen:
                     continue
                 seen.add(vid)
@@ -1473,14 +1512,13 @@ class Pan6Spider:
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids \
             else str(ids or "")
         if vid.startswith(PAN6_FILE_PREFIX):
-            rest = vid[len(PAN6_FILE_PREFIX):].replace("|", "#")
-            identity, _, path = rest.partition("#")
+            identity, path = _pan6_parts(vid[len(PAN6_FILE_PREFIX):])
             name = path.rsplit("/", 1)[-1] if path else "6盘文件"
             return {"list": [{
                 "vod_id": vid, "vod_name": name, "vod_pic": VIDEO_PIC,
                 "vod_content": "文件名: %s" % name, "vod_play_from": "6盘",
-                "vod_play_url": "%s$%s" % (name or "播放",
-                    vid.replace("#", "|")),
+                "vod_play_url": "%s$%s" % (_ep_name(name),
+                                           _pan6_pid(identity, path)),
             }]}
         if vid.startswith(PAN6_BROWSE_PREFIX):
             path = vid[len(PAN6_BROWSE_PREFIX):]
@@ -1501,9 +1539,9 @@ class Pan6Spider:
                 cname = c.get("name") or c.get("path")
                 if not self.isVideoFormat(cname):
                     continue
-                eps.append("%s$%s%s#%s" % (cname, PAN6_FILE_PREFIX,
-                    c.get("identity") or "",
-                    c.get("path")))
+                eps.append("%s$%s" % (_ep_name(cname),
+                                      _pan6_pid(c.get("identity"),
+                                                c.get("path"))))
             return {"list": [{
                 "vod_id": vid, "vod_name": name, "vod_pic": FOLDER_PIC,
                 "vod_content": "6盘目录: %s" % path,
@@ -1541,8 +1579,7 @@ class Pan6Spider:
         if vid.startswith("pan6off:"):
             return self._submit_offline_pan6(vid[8:].strip())
         if vid.startswith(PAN6_FILE_PREFIX):
-            rest = vid[len(PAN6_FILE_PREFIX):].replace("|", "#")
-            identity, _, path = rest.partition("#")
+            identity, path = _pan6_parts(vid[len(PAN6_FILE_PREFIX):])
             if not self._p6_ensure_login():
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "6盘未配置账号（%s）"
@@ -1912,8 +1949,7 @@ class Pan6Spider:
                     "ratio": 1.33})
                 self._p6_walk(cpath, depth + 1, out, seen)
             elif self.isVideoFormat(name):
-                vid = "%s%s#%s" % (PAN6_FILE_PREFIX, c.get("identity") or "",
-                    cpath)
+                vid = _pan6_pid(c.get("identity"), cpath)
                 if vid in seen:
                     continue
                 seen.add(vid)
@@ -3019,7 +3055,7 @@ class Pan115Spider:
                 "vod_id": vid, "vod_name": name, "vod_pic": VIDEO_PIC,
                 "vod_content": "115盘文件",
                 "vod_play_from": "115盘",
-                "vod_play_url": "%s$%s" % (name or "播放", vid),
+                "vod_play_url": "%s$%s" % (_ep_name(name), vid),
             }]}
         if vid.startswith(PAN115_DIR_PREFIX):
             cid = vid[len(PAN115_DIR_PREFIX):].strip() or "0"
@@ -3028,20 +3064,20 @@ class Pan115Spider:
             try:
                 dirs, files = self._115_browse_items(cid)
                 for f in files:
-                    eps.append("%s$%s%s" % (f["name"], PAN115_BFILE_PREFIX,
-                                            f["pc"]))
+                    eps.append("%s$%s%s" % (_ep_name(f["name"]),
+                                            PAN115_BFILE_PREFIX, f["pc"]))
                     self._115_pc_name[f["pc"]] = f["name"]
                 if not files and len(dirs) == 1:
 
                     dirs2, files2 = self._115_browse_items(dirs[0]["fid"])
                     for f in files2:
-                        eps.append("%s$%s%s" % (f["name"],
+                        eps.append("%s$%s%s" % (_ep_name(f["name"]),
                                                 PAN115_BFILE_PREFIX, f["pc"]))
                         self._115_pc_name[f["pc"]] = f["name"]
                     if dirs2:
                         for d in dirs2:
-                            eps.append("%s$%s%s" % (d["name"], PAN115_DIR_PREFIX,
-                                                    d["fid"]))
+                            eps.append("%s$%s%s" % (_ep_name(d["name"], "目录"),
+                                                    PAN115_DIR_PREFIX, d["fid"]))
             except Exception:
                 pass
             return {"list": [{
@@ -4968,7 +5004,7 @@ class PanGuangyaSpider(object):
                 "vod_id": vid, "vod_name": name, "vod_pic": VIDEO_PIC,
                 "vod_content": "光鸭盘文件",
                 "vod_play_from": "光鸭盘",
-                "vod_play_url": "%s$%s" % (name or "播放", vid),
+                "vod_play_url": "%s$%s" % (_ep_name(name), vid),
             }]}
         if vid.startswith(GY_DIR_PREFIX):
             parent = vid[len(GY_DIR_PREFIX):].strip()
@@ -4976,18 +5012,18 @@ class PanGuangyaSpider(object):
             try:
                 dirs, files = self._gy_browse_items(parent)
                 for f in files:
-                    eps.append("%s$%s%s" % (f["name"], GY_BFILE_PREFIX,
+                    eps.append("%s$%s%s" % (_ep_name(f["name"]), GY_BFILE_PREFIX,
                                             f["fid"]))
                     self._cache_name[f["fid"]] = f["name"]
                 if not files and len(dirs) == 1:
                     dirs2, files2 = self._gy_browse_items(dirs[0]["fid"])
                     for f in files2:
-                        eps.append("%s$%s%s" % (f["name"], GY_BFILE_PREFIX,
+                        eps.append("%s$%s%s" % (_ep_name(f["name"]), GY_BFILE_PREFIX,
                                                 f["fid"]))
                         self._cache_name[f["fid"]] = f["name"]
                     for d in dirs2:
-                        eps.append("%s$%s%s" % (d["name"], GY_DIR_PREFIX,
-                                                d["fid"]))
+                        eps.append("%s$%s%s" % (_ep_name(d["name"], "目录"),
+                                                GY_DIR_PREFIX, d["fid"]))
             except Exception:
                 pass
             return {"list": [{
@@ -6184,7 +6220,7 @@ class _PikpakOffline(object):
                 "vod_id": PP_BFILE_PREFIX + fid, "vod_name": name,
                 "vod_pic": VIDEO_PIC, "vod_content": "PikPak盘文件",
                 "vod_play_from": "PikPak盘",
-                "vod_play_url": "%s$%s%s" % (name or "播放",
+                "vod_play_url": "%s$%s%s" % (_ep_name(name),
                                             PP_BFILE_PREFIX, fid),
             }]}
         dirs, files = [], []
@@ -6192,7 +6228,7 @@ class _PikpakOffline(object):
             dirs, files = self.browse_items(fid)
         except Exception:
             pass
-        eps = ["%s$%s%s" % (f["name"], PP_BFILE_PREFIX, f["fid"])
+        eps = ["%s$%s%s" % (_ep_name(f["name"]), PP_BFILE_PREFIX, f["fid"])
                for f in files]
         if not files and len(dirs) == 1:
 
@@ -6200,10 +6236,11 @@ class _PikpakOffline(object):
                 dirs2, files2 = self.browse_items(dirs[0]["fid"])
             except Exception:
                 dirs2, files2 = [], []
-            eps += ["%s$%s%s" % (f["name"], PP_BFILE_PREFIX, f["fid"])
+            eps += ["%s$%s%s" % (_ep_name(f["name"]), PP_BFILE_PREFIX, f["fid"])
                     for f in files2]
             for d in dirs2:
-                eps.append("%s$%s%s" % (d["name"], PP_DIR_PREFIX, d["fid"]))
+                eps.append("%s$%s%s" % (_ep_name(d["name"], "目录"),
+                                        PP_DIR_PREFIX, d["fid"]))
         return {"list": [{
             "vod_id": PP_DIR_PREFIX + fid, "vod_name": "PikPak盘",
             "vod_pic": FOLDER_PIC, "vod_content": "PikPak盘目录",
@@ -7798,7 +7835,7 @@ class Spider(object):
             label = self._eps_label(it, used)
             fp = file_cache.get(str(it.get("hash") or "").lower())
             if fp:
-                eps.append("%s$%s|%s" % (label, PAN6_FILE_PREFIX, fp))
+                eps.append("%s$%s" % (label, _pan6_pid("", fp)))
             else:
                 b64 = base64.b64encode(
                     str(it.get("magnet") or "").encode("utf-8")
@@ -7927,12 +7964,28 @@ class Spider(object):
                     return _text((r or {}).get("url"))
                 return ""
             if key == "6pan":
+                url_cache = getattr(self.p6, "_cache_pan6_url", {}) or {}
+                uc = url_cache.get(h) or url_cache.get(h.upper()) or {}
+                if _text(uc.get("url")) and time.time() < uc.get("expire", 0):
+                    return _text(uc.get("url"))
                 file_cache = getattr(self.p6, "_cache_pan6_file", {}) or {}
                 fp = file_cache.get(h) or file_cache.get(h.upper())
-                if fp:
-                    r = self.p6.playerContent(0, ["pan6f:%s" % fp], None)
-                    return _text((r or {}).get("url"))
-                return ""
+                if not fp:
+                    return ""
+                ident, fpath = "", _text(fp)
+                if isinstance(fp, dict):
+                    ident = _text(fp.get("identity"))
+                    fpath = _text(fp.get("path")) or fpath
+                if not ident and fpath and self.p6._p6_ensure_login():
+                    info = self.p6._p6_file_info(fpath)
+                    if info:
+                        ident = _text(info.get("identity"))
+                        fpath = _text(info.get("path")) or fpath
+                if not ident:
+                    return ""
+                r = self.p6.playerContent(
+                    0, ["pan6f:%s|%s" % (ident, fpath)], None)
+                return _text((r or {}).get("url"))
         except Exception:
             return ""
         return ""
