@@ -22,24 +22,24 @@ _YT_PARAMS = '2AMB'
 _UC_RE = re.compile(r'^UC[0-9A-Za-z_-]{20,}$')
 _YT_CLIENTS = (
     ({'clientName': 'ANDROID', 'clientVersion': '20.10.43', 'androidSdkVersion': 34,
-      'osName': 'Android', 'osVersion': '14', 'hl': 'en', 'gl': 'US'},
-     'com.google.android.youtube/20.10.43 (Linux; U; Android 14) gzip'),
+        'osName': 'Android', 'osVersion': '14', 'hl': 'en', 'gl': 'US'},
+        'com.google.android.youtube/20.10.43 (Linux; U; Android 14) gzip'),
     ({'clientName': 'IOS', 'clientVersion': '20.10.4', 'deviceMake': 'Apple',
-      'deviceModel': 'iPhone16,2', 'osName': 'iPhone', 'osVersion': '18.3.1.22D72',
-      'hl': 'en', 'gl': 'US'},
-     'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU OS 18_3_1 like Mac OS X;)'),
+        'deviceModel': 'iPhone16,2', 'osName': 'iPhone', 'osVersion': '18.3.1.22D72',
+        'hl': 'en', 'gl': 'US'},
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU OS 18_3_1 like Mac OS X;)'),
 )
 _PLAY_CACHE = {}
 _PLAY_INFLIGHT = {}
 _PLAY_LOCK = threading.Lock()
 _VISITOR = ['']
 _CHROME_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 _FAVICON = 'https://www.youtube.com/s/desktop/2ad2ef02/img/favicon_144x144.png'
 
 def _xml(s):
     return (str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-            .replace('"', '&quot;').replace("'", '&apos;'))
+        .replace('"', '&quot;').replace("'", '&apos;'))
 
 def _codecs_of(f):
     m = re.search(r'codecs="([^"]+)"', f.get('mimeType') or '')
@@ -158,7 +158,7 @@ class Spider(Spider):
         def run():
             try:
                 text = self._get_html('https://www.youtube.com/', timeout=6, tries=1,
-                                      headers={'User-Agent': _CHROME_UA})
+                    headers={'User-Agent': _CHROME_UA})
                 self._grab_visitor(text)
             except Exception:
                 pass
@@ -192,7 +192,7 @@ class Spider(Spider):
         else:
             url = 'https://www.youtube.com/results?search_query=%s' % quote(search_keyword or '')
         text = self._get_html(url, timeout=timeout, tries=tries,
-                              headers={'User-Agent': _CHROME_UA})
+            headers={'User-Agent': _CHROME_UA})
         self._grab_visitor(text)
         if not text:
             return '', None
@@ -208,8 +208,8 @@ class Spider(Spider):
     @staticmethod
     def _parse_initial_data(html_str):
         for pat in (r'var\s+ytInitialData\s*=\s*',
-                    r'window\[\s*"ytInitialData"\s*\]\s*=\s*',
-                    r'\bytInitialData\s*=\s*'):
+            r'window\[\s*"ytInitialData"\s*\]\s*=\s*',
+            r'\bytInitialData\s*=\s*'):
             m = re.search(pat, html_str or '')
             if not m:
                 continue
@@ -242,7 +242,7 @@ class Spider(Spider):
 
     def _api_ctx(self):
         client = {'clientName': 'WEB', 'clientVersion': '2.20240310.01.00',
-                  'hl': 'zh-CN', 'gl': 'US'}
+            'hl': 'zh-CN', 'gl': 'US'}
         hdr = {'Content-Type': 'application/json', 'User-Agent': _CHROME_UA}
         if _VISITOR[0]:
             client['visitorData'] = _VISITOR[0]
@@ -253,7 +253,7 @@ class Spider(Spider):
         sess = sess or self.session
         try:
             r = sess.post('%s/%s?key=%s' % ('https://www.youtube.com/youtubei/v1', path, _YT_KEY),
-                          json=payload, headers=self._api_ctx()[1], timeout=timeout)
+                json=payload, headers=self._api_ctx()[1], timeout=timeout)
             if r.status_code != 200:
                 return None
             return r.json()
@@ -265,11 +265,11 @@ class Spider(Spider):
             return [], None
         client, _ = self._api_ctx()
         data = self._api_post('search', {'context': {'client': client}, 'query': keyword},
-                              timeout=12)
+            timeout=12)
         if not data:
             return [], None
         return (self._extract_videos_from_api(data, limit),
-                self._extract_next_continuation(data))
+            self._extract_next_continuation(data))
 
     def _api_channel_videos(self, channel_id, limit=30):
         if not channel_id:
@@ -298,7 +298,7 @@ class Spider(Spider):
             videos, _ = self._api_channel_videos(channel_id, limit)
         if not videos and handle:
             videos, _ = self._handle_pagination(1, channel_name=handle,
-                                                cache_prefix='det_ch')
+                cache_prefix='det_ch')
         out = [v for v in videos if isinstance(v, dict) and v.get('vod_id')]
         if out:
             self._ch_videos_cache[key] = list(out)
@@ -350,7 +350,7 @@ class Spider(Spider):
         def run():
             try:
                 videos, has_more = self._load_page(page, search_keyword, channel_name,
-                                                   cache_prefix, False)
+                    cache_prefix, False)
                 if videos:
                     self._page_put(cache_prefix, page, videos, has_more)
             except Exception:
@@ -371,8 +371,8 @@ class Spider(Spider):
         if search_keyword and not channel_name and _VISITOR[0]:
             client, _ = self._api_ctx()
             data = self._api_post('search',
-                                  {'context': {'client': client}, 'query': search_keyword},
-                                  timeout=8)
+                {'context': {'client': client}, 'query': search_keyword},
+                timeout=8)
             if data is not None:
                 videos = self._extract_videos_from_api(data, 30)
                 token = self._extract_next_continuation(data)
@@ -400,7 +400,7 @@ class Spider(Spider):
         if key not in self.continuation_cache and _allow_rebuild:
             for p in range(1, min(page, 8)):
                 self._handle_pagination(p, search_keyword, channel_name,
-                                        cache_prefix, False)
+                    cache_prefix, False)
                 if key in self.continuation_cache:
                     break
                 if f"{cache_prefix}_{p+1}" not in self.continuation_cache:
@@ -421,8 +421,8 @@ class Spider(Spider):
         has_more = False
         for _ in range(3):
             data = self._api_post(api_type,
-                                  {'context': {'client': client}, 'continuation': token},
-                                  timeout=12)
+                {'context': {'client': client}, 'continuation': token},
+                timeout=12)
             if not data:
                 break
             for v in self._dedup(cache_prefix, self._extract_videos_from_api(data, 30), page):
@@ -441,7 +441,7 @@ class Spider(Spider):
         return out, has_more
 
     def _handle_pagination(self, page, search_keyword=None, channel_name=None,
-                           cache_prefix=None, _allow_rebuild=True):
+        cache_prefix=None, _allow_rebuild=True):
         for attr in ('continuation_cache', 'first_page_cache', '_page_cache', '_page_inflight'):
             if not hasattr(self, attr):
                 setattr(self, attr, {})
@@ -467,7 +467,7 @@ class Spider(Spider):
         if page == 1:
             pref = cache_prefix + '_'
             for k in [k for k in self.continuation_cache
-                      if k.startswith(pref) and k[len(pref):].isdigit()]:
+                if k.startswith(pref) and k[len(pref):].isdigit()]:
                 self.continuation_cache.pop(k, None)
             for k in [k for k in self._page_cache if k[0] == cache_prefix and k[1] > 1]:
                 self._page_cache.pop(k, None)
@@ -485,7 +485,7 @@ class Spider(Spider):
                 has_more = self.first_page_cache[cache_prefix][1]
         else:
             videos, has_more = self._load_page(page, search_keyword, channel_name,
-                                               cache_prefix, _allow_rebuild)
+                cache_prefix, _allow_rebuild)
             if videos:
                 self._page_put(cache_prefix, page, videos, has_more)
 
@@ -515,7 +515,9 @@ class Spider(Spider):
                 if '@' in item and page == 1:
                     parts = item.split('@')
                     name = parts[0] if parts[0] else parts[1]
-                    videos.append({"vod_id": f"channel_{parts[1]}", "vod_name": name, "vod_pic": _FAVICON, "vod_remarks": "频道"})
+                    videos.append(
+                        {"vod_id": f"channel_{parts[1]}", "vod_name": name, "vod_pic": _FAVICON, "vod_remarks": "频道"}
+                    )
                 elif '@' not in item:
                     v_list, m = self._handle_pagination(page, search_keyword=item, cache_prefix=f"search_{item}")
                     videos.extend(v_list)
@@ -532,7 +534,13 @@ class Spider(Spider):
                 res_list.append(v)
                 seen.add(v['vod_id'])
 
-        return {'list': res_list, 'page': page, 'pagecount': page + 1 if has_more else page, 'limit': len(res_list), 'total': len(res_list)}
+        return {
+            'list': res_list,
+            'page': page,
+            'pagecount': page + 1 if has_more else page,
+            'limit': len(res_list),
+            'total': len(res_list)
+        }
 
     def detailContent(self, did):
         try:
@@ -553,7 +561,17 @@ class Spider(Spider):
                 if not m: break
 
             play_urls = [f"{self._safe_title(v['vod_name'])}${v['vod_id']}" for v in all_videos]
-            return {'list': [{"vod_id": video_id, "vod_name": f"频道: {channel_name}", "vod_pic": _FAVICON, "vod_play_from": "频道列表", "vod_play_url": "#".join(play_urls)}]}
+            return {
+                'list': [
+                    {
+                        "vod_id": video_id,
+                        "vod_name": f"频道: {channel_name}",
+                        "vod_pic": _FAVICON,
+                        "vod_play_from": "频道列表",
+                        "vod_play_url": "#".join(play_urls)
+                    }
+                ]
+            }
 
         try:
             hit = self._detail_cache.get(video_id) if isinstance(self._detail_cache, dict) else None
@@ -561,8 +579,8 @@ class Spider(Spider):
                 return {'list': [dict(hit[1])]}
 
             html_content = self._get_html(f"https://www.youtube.com/watch?v={video_id}",
-                                          timeout=8, tries=2,
-                                          headers={'User-Agent': _CHROME_UA})
+                timeout=8, tries=2,
+                headers={'User-Agent': _CHROME_UA})
             self._grab_visitor(html_content)
 
             vd = self._video_details(html_content)
@@ -620,9 +638,9 @@ class Spider(Spider):
         except Exception:
             pg = 1
         v, m = self._handle_pagination(pg, search_keyword=key,
-                                       cache_prefix=f"search_{key}")
+            cache_prefix=f"search_{key}")
         return {'list': v, 'page': pg, 'pagecount': pg + 1 if m else pg,
-                'limit': len(v), 'total': len(v)}
+            'limit': len(v), 'total': len(v)}
 
     @staticmethod
     def _cached_play(vid):
@@ -718,8 +736,8 @@ class Spider(Spider):
 
         if not res:
             res = {"parse": 1,
-                   "url": "https://www.youtube.com/embed/%s?autoplay=1" % video_id,
-                   "header": json.dumps(self.header)}
+                "url": "https://www.youtube.com/embed/%s?autoplay=1" % video_id,
+                "header": json.dumps(self.header)}
         out = dict(res)
         if self.proxy_str:
             out["proxy"] = self.proxy_str
@@ -736,8 +754,8 @@ class Spider(Spider):
     def _refresh_visitor(self, vid):
         try:
             text = self._get_html('https://www.youtube.com/watch?v=' + vid,
-                                  timeout=6, tries=1,
-                                  headers={'User-Agent': _CHROME_UA})
+                timeout=6, tries=1,
+                headers={'User-Agent': _CHROME_UA})
             self._grab_visitor(text)
         except Exception:
             pass
@@ -759,13 +777,13 @@ class Spider(Spider):
                     if left <= 1:
                         return None
                     body = {'videoId': vid, 'context': {'client': cli},
-                            'contentCheckOk': True, 'racyCheckOk': True}
+                        'contentCheckOk': True, 'racyCheckOk': True}
                     if with_params:
                         body['params'] = _YT_PARAMS
                     try:
                         r = sess.post(_YT_PLAYER + '?key=' + _YT_KEY,
-                                      json=body, headers=hdr,
-                                      timeout=min(8, left))
+                            json=body, headers=hdr,
+                            timeout=min(8, left))
                         if r.status_code != 200:
                             continue
                         j = r.json()
@@ -783,7 +801,7 @@ class Spider(Spider):
     @staticmethod
     def _muxed_uri(j):
         mux = [f for f in ((j.get('streamingData') or {}).get('formats') or [])
-               if f.get('url')]
+            if f.get('url')]
         if not mux:
             return None
         mux.sort(key=lambda f: -(int(f.get('bitrate') or 0)))
@@ -801,11 +819,11 @@ class Spider(Spider):
             pass
         try:
             p = ('/data/data/com.fongmi.android.xx/shared_prefs/'
-                 'com.fongmi.android.xx_preferences.xml')
+                'com.fongmi.android.xx_preferences.xml')
             with open(p, 'r', encoding='utf-8', errors='ignore') as fp:
                 txt = fp.read()
             m = (re.search(r'<int[^>]*name="player"[^>]*value="(-?\d+)"', txt)
-                 or re.search(r'<int[^>]*value="(-?\d+)"[^>]*name="player"', txt))
+                or re.search(r'<int[^>]*value="(-?\d+)"[^>]*name="player"', txt))
             if m:
                 return int(m.group(1)) == 2
         except Exception:
@@ -828,6 +846,11 @@ class Spider(Spider):
             exp = 18000
         ttl = min(max(exp - 600, 600), 14400)
         hdr = json.dumps(self.header)
+
+        hls = (sd.get('hlsManifestUrl') or '').strip()
+        if hls:
+            return {"parse": 0, "url": hls, "header": hdr}, ttl
+
         exo = self._is_exo()
 
         if exo:
@@ -869,10 +892,11 @@ class Spider(Spider):
                 auds.append((f, url, irs, xrs))
         if not vids or not auds:
             return None
+        is_live = dur <= 0 and approx <= 0
         if dur <= 0 and approx > 0:
             dur = approx // 1000
         if dur <= 0:
-            return None
+            dur = 3600
         if approx:
             a = approx // 1000
             if a > dur and a - dur <= 3:
@@ -889,44 +913,53 @@ class Spider(Spider):
             idx = sorted(set(int(round(i * (n - 1) / 4.0)) for i in range(5)))
             reps = [reps[i] for i in idx]
         auds.sort(key=lambda t: -int(t[0].get('bitrate') or 0))
-        xml = self._dash_xml(dur, reps, auds[0])
+        xml = self._dash_xml(dur, reps, auds[0], is_live)
         return 'data:application/dash+xml;base64,' + \
             base64.b64encode(xml.encode('utf-8')).decode('ascii')
 
     @staticmethod
-    def _dash_xml(dur, reps, arep):
+    def _dash_xml(dur, reps, arep, is_live=False):
         o = ['<?xml version="1.0" encoding="UTF-8"?>']
-        o.append('<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
-                 'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
-                 'xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" '
-                 'type="static" mediaPresentationDuration="PT%dS" minBufferTime="PT1.500S" '
-                 'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">' % dur)
-        o.append('<Period duration="PT%dS" start="PT0S">' % dur)
+        if is_live:
+            o.append('<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                'xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" '
+                'type="dynamic" minimumUpdatePeriod="PT5S" '
+                'minBufferTime="PT1.500S" '
+                'profiles="urn:mpeg:dash:profile:isoff-live:2011">')
+            o.append('<Period start="PT0S">')
+        else:
+            o.append('<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
+                'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                'xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" '
+                'type="static" mediaPresentationDuration="PT%dS" minBufferTime="PT1.500S" '
+                'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">' % dur)
+            o.append('<Period duration="PT%dS" start="PT0S">' % dur)
         o.append('<AdaptationSet id="0" contentType="video" mimeType="video/mp4" '
-                 'segmentAlignment="true" startWithSAP="1">')
+            'segmentAlignment="true" startWithSAP="1">')
         for i, (f, url, ir, xr) in enumerate(reps):
             fps = int(f.get('fps') or 0)
             fps_attr = ' frameRate="%d"' % fps if fps else ''
             o.append('<Representation id="v%d" codecs="%s" width="%d" height="%d" '
-                     'bandwidth="%d"%s maxPlayoutRate="1" startWithSAP="1">'
-                     '<BaseURL>%s</BaseURL>'
-                     '<SegmentBase indexRange="%s"><Initialization range="%s"/></SegmentBase>'
-                     '</Representation>'
-                     % (i, _xml(_codecs_of(f)), int(f.get('width') or 0),
-                        int(f.get('height') or 0),
-                        int(f.get('bitrate') or f.get('averageBitrate') or 1),
-                        fps_attr, _xml(url), xr, ir))
+                'bandwidth="%d"%s maxPlayoutRate="1" startWithSAP="1">'
+                '<BaseURL>%s</BaseURL>'
+                '<SegmentBase indexRange="%s"><Initialization range="%s"/></SegmentBase>'
+                '</Representation>'
+                % (i, _xml(_codecs_of(f)), int(f.get('width') or 0),
+                    int(f.get('height') or 0),
+                    int(f.get('bitrate') or f.get('averageBitrate') or 1),
+                    fps_attr, _xml(url), xr, ir))
         o.append('</AdaptationSet>')
         f, url, ir, xr = arep
         o.append('<AdaptationSet id="1" contentType="audio" mimeType="audio/mp4" '
-                 'segmentAlignment="true">')
+            'segmentAlignment="true">')
         o.append('<Representation id="a0" codecs="%s" audioSamplingRate="%d" bandwidth="%d">'
-                 '<BaseURL>%s</BaseURL>'
-                 '<SegmentBase indexRange="%s"><Initialization range="%s"/></SegmentBase>'
-                 '</Representation>'
-                 % (_xml(_codecs_of(f)), int(f.get('audioSampleRate') or 44100),
-                    int(f.get('bitrate') or f.get('averageBitrate') or 1),
-                    _xml(url), xr, ir))
+            '<BaseURL>%s</BaseURL>'
+            '<SegmentBase indexRange="%s"><Initialization range="%s"/></SegmentBase>'
+            '</Representation>'
+            % (_xml(_codecs_of(f)), int(f.get('audioSampleRate') or 44100),
+                int(f.get('bitrate') or f.get('averageBitrate') or 1),
+                _xml(url), xr, ir))
         o.append('</AdaptationSet>')
         o.append('</Period>')
         o.append('</MPD>')
@@ -954,7 +987,7 @@ class Spider(Spider):
                 else:
                     for k in obj:
                         if k in ('reelShelfRenderer', 'shortsLockupViewModel',
-                                 'reelItemRenderer', 'richShelfRenderer'):
+                            'reelItemRenderer', 'richShelfRenderer'):
                             continue
                         scan(obj[k])
             elif isinstance(obj, list):
@@ -970,7 +1003,12 @@ class Spider(Spider):
             title = title_obj.get('simpleText') or title_obj.get('runs', [{}])[0].get('text', '')
             if not title: return None
             dur = r.get('lengthText', {}).get('simpleText', 'LIVE')
-            return {"vod_id": vid, "vod_name": html.unescape(title), "vod_pic": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg", "vod_remarks": dur}
+            return {
+                "vod_id": vid,
+                "vod_name": html.unescape(title),
+                "vod_pic": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+                "vod_remarks": dur
+            }
         except: return None
 
     def _parse_lockup(self, l):
@@ -989,7 +1027,12 @@ class Spider(Spider):
                 texts = [t for t in texts if t]
                 remark = texts[0] if texts else ''
             except: pass
-            return {"vod_id": vid, "vod_name": html.unescape(title), "vod_pic": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg", "vod_remarks": remark or 'VIDEO'}
+            return {
+                "vod_id": vid,
+                "vod_name": html.unescape(title),
+                "vod_pic": f"https://img.youtube.com/vi/{vid}/hqdefault.jpg",
+                "vod_remarks": remark or 'VIDEO'
+            }
         except: return None
 
     def _extract_continuation_token(self, html_str):
