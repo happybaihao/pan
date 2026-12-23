@@ -213,7 +213,25 @@ def _urlopen(req, timeout=20, proxy=""):
 _LSP_TL = threading.local()
 
 
+_sp_proxy_addr = _proxy_addr
+
+
 class LocalStreamProxy:
+    """本地 Range 代理（抗抖动版）
+
+    播放器连 127.0.0.1，代理按分片向 PikPak CDN 并发拉流。
+    针对「播一会儿就 0 速度」做了四件事：
+
+      1. 多 CDN 节点轮询：file_info 里 medias 的每条直链都会登记，
+         某个节点变慢/被限/超时就把分片挪到别的节点，不会一条链卡死全片；
+      2. 单分片硬超时：一块超过 stall 秒没拿回来就丢弃，换新连接重拉；
+      3. 卡死看门狗：连续 stall 秒没有任何字节写出，自动重新解析直链；
+      4. 不轻易断流：单个分片失败只重试，只有连续 give_up 秒都拿不到才放弃
+         （旧版一处失败就 break，播放器表现为「播一会儿没速度」）；
+      5. 长连接定流量轮换：单条连接拉满 rotate 字节就换新连接，
+         避开 CDN 对单连接的限制。
+    """
+
     _inst = None
     _tls_ctx = None
     _tls_lock = threading.Lock()
@@ -230,15 +248,45 @@ class LocalStreamProxy:
         self._items = {}
         self._seq = 0
         self._lock = threading.Lock()
-        # 低并发版：6666 壳子代理对并发 CONNECT 隧道有限制，
-        # 原版 16 线程 + 24 个在飞 Range 容易打满导致按序输出全盘卡死
-        self.thread = 4
+        # ext 可覆盖：streamThreads / streamBlock(KB) / streamCache(MB)
+        self.thread = 6
         self.block = 512 << 10
-        self.preload = 4 << 20
-        self.cache_max = 16 << 20
-        self._pool = ThreadPoolExecutor(max_workers=8)
-        self._warm_pool = ThreadPoolExecutor(max_workers=3)
-        self._rescue_pool = ThreadPoolExecutor(max_workers=1)
+        self.preload = 12 << 20
+        self.cache_max = 32 << 20
+        self.stall = 10.0            # 单分片硬超时（秒）
+        self.give_up = 120.0         # 连续拿不到多久才放弃（秒）
+        self.rotate = 48 << 20       # 单连接拉满多少字节换连接
+        self._pool = ThreadPoolExecutor(max_workers=24)
+        self._warm_pool = ThreadPoolExecutor(max_workers=4)
+
+    def configure(self, ext_obj):
+        """从 ext 读流代理参数，非法值忽略。"""
+        if not isinstance(ext_obj, dict):
+            return
+
+        def _num(keys, default, cast=float, lo=None):
+            for k in keys:
+                if k in ext_obj:
+                    try:
+                        v = cast(float(ext_obj.get(k)))
+                    except (TypeError, ValueError):
+                        continue
+                    if lo is not None and v < lo:
+                        v = lo
+                    return v
+            return default
+
+        self.thread = int(_num(("streamThreads", "stream_threads", "拉流线程"),
+                               6, float, 1))
+        kb = _num(("streamBlock", "stream_block", "分片大小"), 0, float, 0)
+        if kb:
+            self.block = int(kb * 1024)
+        mb = _num(("streamCache", "stream_cache", "缓存大小"), 0, float, 0)
+        if mb:
+            self.cache_max = int(mb * 1024 * 1024)
+        st = _num(("streamStall", "stream_stall", "卡死超时"), 0, float, 0)
+        if st:
+            self.stall = st
 
     def _ensure_server(self):
         if self._srv is not None:
@@ -282,30 +330,47 @@ class LocalStreamProxy:
 
     def probe(self, sid, timeout=6):
         """探一下代理能不能真取到这一条流：取不到就别给代理地址，
-        免得壳子点开是一堆 502（之前就是这个毛病）。"""
+        免得壳子点开是一堆 502。本地回环，不走系统代理。"""
         if not sid or not self._port:
             return False
+        c = None
         try:
-            req = urllib.request.Request(
-                "%s/probe/%s" % (self.base_url(), sid),
-                headers={"Range": "bytes=0-255"})
-            with _urlopen(req, timeout=timeout) as r:
-                return r.status == 200 and bool(r.read(16))
+            c = _lsp_http.HTTPConnection("127.0.0.1", self._port,
+                                         timeout=timeout)
+            c.request("GET", "/probe/%s" % sid,
+                      headers={"Range": "bytes=0-255"})
+            r = c.getresponse()
+            body = r.read(16)
+            return r.status == 200 and bool(body)
         except Exception:
             return False
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
 
+    # ---------------- 条目 ----------------
     def register(self, url, headers=None, size=0, refresh=None):
-        if not url or not self._ensure_server():
+        """url 可以是单条，也可以是列表（多 CDN 节点）。"""
+        if isinstance(url, (list, tuple)):
+            urls = [u for u in url if u]
+        else:
+            urls = [url] if url else []
+        if not urls or not self._ensure_server():
             return ""
-        it = {"url": url, "headers": dict(headers or {}), "size": int(size or 0),
-              "refresh": refresh, "cache": {}, "corder": [], "csize": 0, "busy": {},
+        it = {"url": urls[0], "urls": urls,
+              "headers": dict(headers or {}), "size": int(size or 0),
+              "refresh": refresh, "cache": {}, "corder": [], "csize": 0,
+              "busy": {}, "_bad": {}, "_rr": 0,
               "_clock": threading.Lock()}
         with self._lock:
             self._seq += 1
             sid = "%08x" % ((self._seq * 2654435761) & 0xFFFFFFFF)
             self._items[sid] = it
-            if len(self._items) > 96:
-                for k in list(self._items.keys())[:48]:
+            if len(self._items) > 32:
+                for k in list(self._items.keys())[:16]:
                     self._items.pop(k, None)
         self._start_warm(it)
         return sid
@@ -331,7 +396,7 @@ class LocalStreamProxy:
 
     def _conn(self, url):
         scheme, host, port, _p = self._split(url)
-        proxy = _proxy_addr()
+        proxy = _sp_proxy_addr()
         key = (scheme, host, port, proxy)
         c = getattr(_LSP_TL, "c", None)
         if c is not None and getattr(_LSP_TL, "k", None) == key:
@@ -345,24 +410,25 @@ class LocalStreamProxy:
             # 经壳子本地代理取流：https 走 CONNECT 隧道，http 明文直接连代理
             phost, pport = proxy
             if scheme == "https":
-                c = _lsp_http.HTTPSConnection(phost, pport, timeout=30,
+                c = _lsp_http.HTTPSConnection(phost, pport, timeout=15,
                                               context=self._tls())
                 c.set_tunnel(host, port)
             else:
-                c = _lsp_http.HTTPConnection(phost, pport, timeout=30)
+                c = _lsp_http.HTTPConnection(phost, pport, timeout=15)
         elif scheme == "https":
-            c = _lsp_http.HTTPSConnection(host, port, timeout=30,
+            c = _lsp_http.HTTPSConnection(host, port, timeout=15,
                                           context=self._tls())
         else:
-            c = _lsp_http.HTTPConnection(host, port, timeout=30)
+            c = _lsp_http.HTTPConnection(host, port, timeout=15)
         _LSP_TL.c = c
         _LSP_TL.k = key
+        _LSP_TL.nb = 0
         return c
 
     def _req_path(self, url):
         """http 明文经代理时请求行要 absolute-URI；https 走 CONNECT 用原路径。"""
         scheme, host, port, path = self._split(url)
-        if scheme == "http" and _proxy_addr():
+        if scheme == "http" and _sp_proxy_addr():
             hp = host if port == 80 else "%s:%d" % (host, port)
             return "http://%s%s" % (hp, path)
         return path
@@ -377,6 +443,35 @@ class LocalStreamProxy:
                 pass
         _LSP_TL.c = None
         _LSP_TL.k = None
+        _LSP_TL.nb = 0
+
+    @staticmethod
+    def _mark_bad(it, url, seconds=20.0):
+        try:
+            it.setdefault("_bad", {})[url] = time.time() + seconds
+        except Exception:
+            pass
+
+    def _pick_url(self, it):
+        """挑一个当前没被标记坏的节点，轮询摊开。"""
+        urls = it.get("urls") or []
+        if not urls:
+            return ""
+        if len(urls) == 1:
+            return urls[0]
+        bad = it.setdefault("_bad", {})
+        now = time.time()
+        n = int(it.get("_rr") or 0)
+        for k in range(len(urls)):
+            u = urls[(n + k) % len(urls)]
+            if bad.get(u, 0.0) <= now:
+                it["_rr"] = n + k + 1
+                return u
+        # 全都被标记坏了：清空重来，别把整条流卡死
+        bad.clear()
+        u = urls[n % len(urls)]
+        it["_rr"] = n + 1
+        return u
 
     def _maybe_refresh(self, it):
         if not it.get("refresh"):
@@ -393,9 +488,15 @@ class LocalStreamProxy:
             it["_refreshed_ok"] = False
             try:
                 url, headers = it["refresh"]() or ("", {})
-                if url:
-                    it["url"] = url
+                if isinstance(url, (list, tuple)):
+                    urls = [u for u in url if u]
+                else:
+                    urls = [url] if url else []
+                if urls:
+                    it["urls"] = urls
+                    it["url"] = urls[0]
                     it["headers"] = dict(headers or {})
+                    it["_bad"] = {}
                     it["_refreshed_ok"] = True
                     return True
             except Exception:
@@ -407,12 +508,17 @@ class LocalStreamProxy:
         want = end - start + 1
         if want <= 0:
             return b""
-        for attempt in range(3):
-            url = it.get("url") or ""
+        want_abs = start + sh
+        urls = it.get("urls") or []
+        if not urls:
+            return b""
+        attempts = max(3, len(urls) * 2 + 1)
+        for attempt in range(attempts):
+            url = self._pick_url(it)
             if not url:
                 return b""
             h = dict(it.get("headers") or {})
-            h["Range"] = "bytes=%d-%d" % (start + sh, end + sh)
+            h["Range"] = "bytes=%d-%d" % (want_abs, want_abs + want - 1)
             h["Accept-Encoding"] = "identity"
             h.setdefault("User-Agent", "Mozilla/5.0")
             try:
@@ -426,27 +532,30 @@ class LocalStreamProxy:
                     except Exception:
                         pass
                     self._drop()
-                    if self._maybe_refresh(it):
-                        continue
-                    return b""
-                cr = re.match(r'bytes\s+(\d+)-(\d+)/(\d+)', r.getheader('Content-Range') or '', re.I)
-                want_abs = start + sh
+                    self._mark_bad(it, url)
+                    self._maybe_refresh(it)
+                    continue
+                cr = re.match(r'bytes\s+(\d+)-(\d+)/(\d+)',
+                              r.getheader('Content-Range') or '', re.I)
                 skip = 0
                 if r.status == 206:
                     if not cr:
                         self._drop()
-                        return b""
+                        self._mark_bad(it, url)
+                        continue
                     # 代理/CDN 偶尔按自己的边界对齐 Range：只要返回区间覆盖
                     # 所需数据，就按实际起点裁掉前缀，而不是整块丢弃
                     skip = want_abs - int(cr.group(1))
                     if skip < 0 or skip >= want:
                         self._drop()
-                        return b""
+                        self._mark_bad(it, url)
+                        continue
                 if cr:
                     it['size'] = int(cr.group(3))
                 if r.status == 200 and want_abs:
                     self._drop()
-                    return b""
+                    self._mark_bad(it, url)
+                    continue
                 need = want + skip
                 buf, got = [], 0
                 while got < need:
@@ -456,20 +565,27 @@ class LocalStreamProxy:
                     buf.append(d)
                     got += len(d)
                 if r.status == 200:
-                    # 上游忽略 Range 返回全量流时主动断开连接，避免残留数据污染长连接复用
+                    # 上游忽略 Range 返回全量流时主动断开，避免残留数据污染长连接复用
                     self._drop()
                 if got >= need:
-                    data = b"".join(buf)
-                    return data[skip:skip + want]
+                    data = b"".join(buf)[skip:skip + want]
+                    it.get("_bad", {}).pop(url, None)
+                    # 单连接定流量轮换，避开 CDN 对单连接的限制
+                    nb = int(getattr(_LSP_TL, "nb", 0)) + want
+                    if self.rotate and nb >= self.rotate:
+                        self._drop()
+                    else:
+                        _LSP_TL.nb = nb
+                    return data
                 self._drop()
+                self._mark_bad(it, url, 45.0)
             except Exception:
                 self._drop()
-                if attempt < 2:
-                    if self._maybe_refresh(it):
-                        continue
-                    # CDN 域名偶发解析失败 / 连接被掐：换新连接重试
-                    time.sleep(0.1 * (attempt + 1))
+                self._mark_bad(it, url, 45.0)
+                if self._maybe_refresh(it):
                     continue
+                time.sleep(min(1.0, 0.05 * (attempt + 1)))
+                continue
         return b""
 
     def _total_size(self, it):
@@ -480,8 +596,10 @@ class LocalStreamProxy:
             if it.get("size"):
                 return it["size"]
             sh = int(it.get("shift") or 0)
-            url = it.get("url") or ""
-            for attempt in range(3):
+            for attempt in range(4):
+                url = self._pick_url(it)
+                if not url:
+                    break
                 try:
                     h = dict(it.get("headers") or {})
                     h["Range"] = "bytes=%d-%d" % (sh, sh)
@@ -507,7 +625,8 @@ class LocalStreamProxy:
                         break
                 except Exception:
                     self._drop()
-                    if attempt < 2:
+                    self._mark_bad(it, url, 45.0)
+                    if attempt < 3:
                         if self._maybe_refresh(it):
                             continue
                         time.sleep(0.25 * (attempt + 1))
@@ -545,7 +664,8 @@ class LocalStreamProxy:
                 head = self._fetch_range(it, 0, self._chunk(0) - 1) or b""
             except Exception:
                 pass
-            it["shift"], it["ctype"] = self._sniff_head(head, it.get("url") or "")
+            it["shift"], it["ctype"] = self._sniff_head(
+                head, it.get("url") or "")
             if not it["shift"] and len(head) == self._chunk(0):
                 self._cache_put(it, 0, head)
 
@@ -561,12 +681,15 @@ class LocalStreamProxy:
                 shift, ctype = i, "video/x-matroska"
             elif j >= 4:
                 shift = j - 4
-                ctype = "video/quicktime" if head[j + 4:j + 6] == b"qt" else "video/mp4"
+                ctype = ("video/quicktime" if head[j + 4:j + 6] == b"qt"
+                         else "video/mp4")
             elif head[:3] == b"FLV":
                 ctype = "video/x-flv"
-            elif len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+            elif (len(head) >= 377 and head[0] == 0x47
+                  and head[188] == 0x47 and head[376] == 0x47):
                 ctype = "video/mp2t"
-            elif head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+            elif head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3",
+                                                    b"\xff\xf2"):
                 ctype = "audio/mpeg"
         if not ctype:
             ctype = LocalStreamProxy._ext_mime(url)
@@ -575,9 +698,11 @@ class LocalStreamProxy:
     @staticmethod
     def _ext_mime(url):
         ext = os.path.splitext((url or "").split("?")[0].lower())[1]
-        return {".mp4": "video/mp4", ".mkv": "video/x-matroska", ".flv": "video/x-flv",
-                ".ts": "video/mp2t", ".m3u8": "application/vnd.apple.mpegurl",
-                ".avi": "video/x-msvideo", ".mov": "video/quicktime"}.get(ext, "video/mp4")
+        return {".mp4": "video/mp4", ".mkv": "video/x-matroska",
+                ".flv": "video/x-flv", ".ts": "video/mp2t",
+                ".m3u8": "application/vnd.apple.mpegurl",
+                ".avi": "video/x-msvideo",
+                ".mov": "video/quicktime"}.get(ext, "video/mp4")
 
     def _fetch_range(self, it, start, end):
         return self._fetch_block(it, start, end)
@@ -585,9 +710,7 @@ class LocalStreamProxy:
     def _chunk(self, off):
         if off < (16 << 20):
             return 256 << 10
-        if off < (64 << 20):
-            return 512 << 10
-        return max(65536, int(self.block or (256 << 10)))
+        return max(65536, int(self.block or (512 << 10)))
 
     def _cache_get(self, it, p, expected_len):
         clock = it.get("_clock")
@@ -608,7 +731,7 @@ class LocalStreamProxy:
             it["csize"] = it.get("csize", 0) + len(d)
             order = it.setdefault("corder", [])
             order.append(p)
-            cap = max(4 << 20, int(self.cache_max or (16 << 20)))
+            cap = max(4 << 20, int(self.cache_max or (32 << 20)))
             while it["csize"] > cap and order:
                 k = order.pop(0)
                 old = cache.pop(k, None)
@@ -684,10 +807,12 @@ class LocalStreamProxy:
             bounds.append((pos, b))
             pos = b + 1
         n = len(bounds)
-        W = max(1, int(self.thread or 16))
+        W = max(2, int(self.thread or 6))
         look = min(n, W + max(4, W // 2))
         pending = {}
         idx = 0
+        stall = max(4.0, float(self.stall or 10.0))
+        give_up = max(stall * 3, float(self.give_up or 120.0))
 
         def push(i):
             p, b = bounds[i]
@@ -701,65 +826,65 @@ class LocalStreamProxy:
             push(idx)
             idx += 1
 
-        ok = True
+        last_ok = time.time()
         try:
             for k in range(n):
                 p, b = bounds[k]
+                want_len = b - p + 1
                 v = pending.pop(p, None)
                 if v is None:
-                    hit = self._cache_get(it, p, b - p + 1)
-                    if hit is not None:
-                        v = hit
-                    else:
-                        v = self._queue_block(it, p, b) or self._pool.submit(self._fetch_block, it, p, b)
+                    v = self._cache_get(it, p, want_len)
+                if v is None:
+                    v = self._queue_block(it, p, b)
+
+                d = b""
                 if isinstance(v, bytes):
                     d = v
-                else:
+                elif v is not None:
                     try:
-                        try:
-                            # 原版 1.5 秒就开救援任务，代理稍慢时请求量翻倍；
-                            # 放宽到 6 秒，避免自己把 6666 打满
-                            d = v.result(timeout=6)
-                        except concurrent.futures.TimeoutError:
-                            rescue = self._rescue_pool.submit(self._fetch_block, it, p, b)
-                            done, _ = concurrent.futures.wait((v, rescue), timeout=30,
-                                return_when=concurrent.futures.FIRST_COMPLETED)
-                            d = next(iter(done)).result() if done else b""
-                            if not d:
-                                other = rescue if v in done else v
-                                d = other.result(timeout=30)
-                            if d and len(d) == b - p + 1:
-                                self._cache_put(it, p, d)
-                            if not rescue.done():
-                                rescue.cancel()
+                        d = v.result(timeout=stall)
                     except Exception:
                         d = b""
-                if not d:
-                    # 最后再同步补拉一次，避免单个偶发失败导致整条流断掉
+                        # 卡住的分片：直接丢掉，换节点重来
+                        try:
+                            if not v.done():
+                                v.cancel()
+                        except Exception:
+                            pass
+                        self._maybe_refresh(it)
+
+                if not d or len(d) != want_len:
+                    # 最后再同步补拉一次（会自动换节点）
                     d = self._fetch_block(it, p, b)
-                    if d and len(d) == b - p + 1:
-                        self._cache_put(it, p, d)
-                if not d:
-                    ok = False
-                    break
+
+                # 关键：单个分片失败不再断流 —— 一直重试到 give_up 秒
+                while (not d or len(d) != want_len) and \
+                        (time.time() - last_ok) < give_up:
+                    time.sleep(0.25)
+                    self._maybe_refresh(it)
+                    d = self._fetch_block(it, p, b)
+
+                if not d or len(d) != want_len:
+                    return False
+
+                self._cache_put(it, p, d)
                 try:
                     wfile.write(d)
                     wfile.flush()
                 except Exception:
-                    ok = False
-                    break
+                    return False
+                last_ok = time.time()
                 while idx < n and len(pending) < look:
                     push(idx)
                     idx += 1
+            return True
         finally:
-            if not ok and pending:
-                for v in pending.values():
-                    if not isinstance(v, bytes) and hasattr(v, "cancel"):
-                        try:
-                            v.cancel()
-                        except Exception:
-                            pass
-        return ok
+            for v in pending.values():
+                if not isinstance(v, bytes) and hasattr(v, "cancel"):
+                    try:
+                        v.cancel()
+                    except Exception:
+                        pass
 
     @staticmethod
     def _empty(handler, code):
@@ -786,7 +911,8 @@ class LocalStreamProxy:
             if mode == "probe":
                 body = self._fetch_range(it, 0, 255)
                 handler.send_response(200 if body else 502)
-                handler.send_header("Content-Type", "application/octet-stream")
+                handler.send_header("Content-Type",
+                                    "application/octet-stream")
                 handler.send_header("Content-Length", str(len(body)))
                 handler.end_headers()
                 if body:
@@ -809,11 +935,13 @@ class LocalStreamProxy:
             length = end - start + 1
             has_range = bool(handler.headers.get("Range"))
             handler.send_response(206 if has_range else 200)
-            handler.send_header("Content-Type", it.get("ctype") or self._ext_mime(it.get("url") or ""))
+            handler.send_header("Content-Type", it.get("ctype")
+                                or self._ext_mime(it.get("url") or ""))
             handler.send_header("Accept-Ranges", "bytes")
             handler.send_header("Content-Length", str(length))
             if has_range:
-                handler.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+                handler.send_header("Content-Range",
+                                    "bytes %d-%d/%d" % (start, end, total))
             handler.end_headers()
             if handler.command == "HEAD":
                 return
@@ -833,8 +961,6 @@ class LocalStreamProxy:
                 handler.end_headers()
             except Exception:
                 pass
-
-
 
 
 class Spider(_BaseSpider):
@@ -859,6 +985,9 @@ class Spider(_BaseSpider):
         self._catalog_ver = ""
         # PikPak 代理：默认借壳子「代理订阅」本地端口 127.0.0.1:6666
         self._pikpak_proxy = _SHELL_PROXY
+        # 播放取哪一份：original=原片（默认）/ transcoded=转码版（码率低，
+        # 慢网或限速时更顺，代价是画质降一档）
+        self._pk_quality = "original"
         # ext 兼容：JSON 里可给 fav_file/download_dir；纯链接文本作收藏种子
         ext_obj = extend
         if isinstance(extend, str) and extend.strip()[:1] in "[{":
@@ -905,6 +1034,11 @@ class Spider(_BaseSpider):
             self._catalog_proxy = str(
                 ext_obj.get("catalog_proxy") or ext_obj.get("catalogProxy")
                 or ext_obj.get("目录代理") or "").strip()
+            qv = (ext_obj.get("pikpakQuality")
+                  or ext_obj.get("pikpak_quality")
+                  or ext_obj.get("pikpak画质") or "")
+            if str(qv).strip():
+                self._pk_quality = str(qv).strip().lower()
             self._stream_proxy = _as_flag(
                 ext_obj.get("streamProxy") if "streamProxy" in ext_obj
                 else (ext_obj.get("stream_proxy")
@@ -1145,7 +1279,8 @@ class Spider(_BaseSpider):
                     "header": ""}
         share_id, pass_code, file_id, name, _ctx = \
             self._parse_file_id(id)
-        url = self._resolve_file_url(share_id, pass_code, file_id)
+        urls = self._resolve_file_urls(share_id, pass_code, file_id)
+        url = urls[0] if urls else ""
         if url and name.lower().endswith(_IMAGE_EXT):
             return {"parse": 0, "jx": 0, "url": "pics://" + url,
                     "header": {}}
@@ -1165,11 +1300,11 @@ class Spider(_BaseSpider):
                     proxy = LocalStreamProxy.instance()
 
                     def _refresh():
-                        fresh = self._resolve_file_url(
+                        fresh = self._resolve_file_urls(
                             share_id, pass_code, file_id)
                         return fresh, {"User-Agent": self._ua}
 
-                    sid = proxy.register(url, {"User-Agent": self._ua},
+                    sid = proxy.register(urls, {"User-Agent": self._ua},
                                          refresh=_refresh)
                     if sid and proxy.probe(sid):
                         return {"parse": 0, "jx": 0,
@@ -1181,9 +1316,86 @@ class Spider(_BaseSpider):
                 "header": {"User-Agent": self._ua,
                            "Referer": "https://mypikpak.com/"} if url else {}}
 
-    def _resolve_file_url(self, share_id, pass_code, file_id):
+    @staticmethod
+    def _group_renditions(info):
+        """把 file_info 里的直链按「文件大小 f」分组。
+
+        坑：medias 里不只有原片，还会带转码版（category=transcoded），
+        大小和原片完全不同。把不同版本的字节混着取，播放器拿到的是
+        拼坏的片子（花屏/音画不同步/直接打不开）。同一组才是同一份
+        数据的不同 CDN 节点，才可以轮换。
+        """
+        size = 0
+        try:
+            size = int(info.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        buckets, cats = {}, {}
+
+        def _add(u, f, cat):
+            if not u:
+                return
+            if u not in buckets.setdefault(f, []):
+                buckets[f].append(u)
+            cats.setdefault(f, set()).add(cat)
+
+        web = info.get("web_content_link") or ""
+        if web:
+            _add(web, size, "original")
+        for m in (info.get("medias") or []):
+            try:
+                u = ((m.get("link") or {}).get("url") or "")
+            except Exception:
+                u = ""
+            if not u:
+                continue
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)
+            except Exception:
+                qs = {}
+            try:
+                f = int((qs.get("f") or ["0"])[0] or 0)
+            except (TypeError, ValueError):
+                f = 0
+            cat = str((qs.get("category") or [""])[0] or "")
+            _add(u, f or size, cat)
+        return size, buckets, cats
+
+    def _pick_rendition(self, size, buckets, cats, want="original"):
+        """选哪一份：original=原片，transcoded=转码版（码率低，慢网更顺）。"""
+        if not buckets:
+            return []
+        want = str(want or "original").lower()
+        pick = None
+        if want in ("transcoded", "transcode", "转码", "低码率", "small"):
+            cand = [f for f in buckets if f and f != size]
+            pick = min(cand) if cand else None
+        if pick is None:
+            if size and size in buckets:
+                pick = size
+            else:
+                orig = [f for f, c in cats.items() if "original" in c]
+                if orig:
+                    pick = max(orig)
+                else:
+                    pick = max(buckets)
+        urls, seen = [], set()
+        for u in buckets.get(pick) or []:
+            if u in seen:
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
+
+    def _resolve_file_urls(self, share_id, pass_code, file_id):
+        """取这个文件所有可用的直链（同一份数据的多个 CDN 节点）。
+
+        ext 里 pikpakQuality 可切版本：
+          不写/original → 原片（默认，画质最好）
+          transcoded    → 转码版（码率低很多，慢网/限速时更顺）
+        """
         if not share_id or not file_id:
-            return ""
+            return []
         try:
             if not self.token:
                 self._refresh_captcha("GET:/drive/v1/share/file_info")
@@ -1201,12 +1413,15 @@ class Spider(_BaseSpider):
                 "https://api-drive.mypikpak.net/drive/v1/share/file_info?"
                 + qs)
             info = (j or {}).get("file_info") or {}
-            url = info.get("web_content_link") or ""
-            if not url and info.get("medias"):
-                url = (info["medias"][0].get("link") or {}).get("url") or ""
-            return url or ""
+            size, buckets, cats = self._group_renditions(info)
+            return self._pick_rendition(
+                size, buckets, cats, getattr(self, "_pk_quality", "original"))
         except Exception:
-            return ""
+            return []
+
+    def _resolve_file_url(self, share_id, pass_code, file_id):
+        urls = self._resolve_file_urls(share_id, pass_code, file_id)
+        return urls[0] if urls else ""
 
     # ================= Action（道长 action 测试的写法） =================
     def action(self, action_str):
