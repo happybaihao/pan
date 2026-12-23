@@ -1496,20 +1496,53 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 CAT_ID = 22392
 
+# ---- 分类表：对照 rulel.com 首页导航补齐（原版只接了磁力总汇）
+# 磁力总汇 22392 下挂的 5 个是 tag，不是分类，抓取时要走 tags 参数。
+# 后面几个是站上的网盘区（PIKPAK资源及其子区）和图文区，
+# 图文区在播放器里没有视频线路，但分类里能浏览、详情能看体积和原帖。
+CAT_MAGNET = 22392
+CAT_PIKPAK = 20216
+CAT_APEX = 24990
+CAT_LADA = 24567
+CAT_PANDACLASS = 24140
+CAT_JINRICP = 24139
+CAT_SEXYGIRL = 1
+CAT_COSPLAY = 751
+CAT_JAVPHOTO = 1172
+CAT_BOOKS = 20590
+
 CATE = [
-    {"type_id": str(CAT_ID), "type_name": "全部磁力"},
+    {"type_id": str(CAT_MAGNET), "type_name": "全部磁力"},
     {"type_id": "22393", "type_name": "亚洲有码"},
     {"type_id": "22395", "type_name": "亚洲无码"},
     {"type_id": "22396", "type_name": "欧美无码"},
     {"type_id": "22394", "type_name": "国产原创"},
     {"type_id": "20222", "type_name": "中文字幕"},
+    {"type_id": str(CAT_PIKPAK), "type_name": "PikPak资源"},
+    {"type_id": str(CAT_LADA), "type_name": "LADA破解"},
+    {"type_id": str(CAT_PANDACLASS), "type_name": "PandaClass"},
+    {"type_id": str(CAT_JINRICP), "type_name": "JINRICP"},
+    {"type_id": str(CAT_APEX), "type_name": "ApexDrive"},
+    {"type_id": str(CAT_SEXYGIRL), "type_name": "美女写真"},
+    {"type_id": str(CAT_COSPLAY), "type_name": "Cosplay"},
+    {"type_id": str(CAT_JAVPHOTO), "type_name": "JAV.PHOTO"},
+    {"type_id": str(CAT_BOOKS), "type_name": "情色小说"},
 ]
+
+# 图文/小说区（没有视频线路，想收起来就给 ext 写 "galleryCats": 0）
+GALLERY_CATS = {CAT_SEXYGIRL, CAT_COSPLAY, CAT_JAVPHOTO, CAT_BOOKS}
 
 TAG_IDS = {22393, 22395, 22396, 22394, 20222}
 
+# 首页混排：磁力 + PikPak 资源 + ApexDrive（后面两个的帖子里带 mypikpak 分享）
+HOME_MIX = (CAT_MAGNET, CAT_PIKPAK, CAT_APEX)
+HOME_MIX_PER = 8
+
 PER_PAGE = 12
 
-CAT_IDS = str(CAT_ID)
+# 搜索范围：磁力 + PikPak 网盘区（原来只搜磁力，PikPak 帖子搜不到）
+CAT_IDS = ",".join(str(x) for x in (
+    CAT_MAGNET, CAT_PIKPAK, CAT_APEX, CAT_LADA, CAT_PANDACLASS, CAT_JINRICP))
 
 PIC_PROXY = {
     "mode": "origin",
@@ -5155,7 +5188,10 @@ class PanPikpakSpider:
                     videos.append(f)
 
         try:
-            root = self._share_root(share_id, pass_code)
+            # 原版这里固定从分享根开始，导致按需展开的子目录再点进去
+            # 还是拿到根目录那一层。有 parent_id 就从该目录开始列。
+            root = (self._list_dir(share_id, pass_code, parent_id)
+                    if parent_id else self._share_root(share_id, pass_code))
         except Exception as e:
             return [], [], str(e)
         walk(root, 0)
@@ -5211,7 +5247,60 @@ class PanPikpakSpider:
                 return ""
         return ""
 
-    def episodes(self, links):
+    _CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
+                 "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+    @classmethod
+    def _cn2int(cls, s):
+        s = str(s or "").strip()
+        if not s:
+            return None
+        if s.isdigit():
+            return int(s)
+        total, cur = 0, 0
+        for ch in s:
+            if ch in cls._CN_DIGIT:
+                cur = cls._CN_DIGIT[ch]
+            elif ch == "十":
+                cur = (cur or 1) * 10
+                total += cur
+                cur = 0
+            elif ch == "百":
+                cur = (cur or 1) * 100
+                total += cur
+                cur = 0
+            else:
+                return None
+        return total + cur
+
+    @classmethod
+    def _num_before(cls, name, units):
+        for u in units:
+            m = re.search(r"第([零〇一二两三四五六七八九十百\d]{1,4})%s" % u,
+                          str(name or ""))
+            if m:
+                v = cls._cn2int(m.group(1))
+                if v is not None:
+                    return v
+        return None
+
+    @classmethod
+    def _title_nums(cls, title):
+        return (cls._num_before(title, "季"), cls._num_before(title, "期集话"))
+
+    @classmethod
+    def _hint_rank(cls, name, season, epi):
+        """帖子标题写着第几季第几集时，把同名那一期排到最前面，
+        免得点开详情默认播的是别的期。"""
+        ns = cls._num_before(name, "季")
+        ne = cls._num_before(name, "期集话")
+        if epi is not None and ne == epi:
+            return 0 if (season is None or ns == season) else 1
+        if season is not None and ns == season:
+            return 2
+        return 3
+
+    def episodes(self, links, title=""):
         """把分享链接变成播放线路（集数）。"""
         if not self.enable or not links:
             return []
@@ -5263,6 +5352,13 @@ class PanPikpakSpider:
                     eps.append("%s$%s" % (label, self._file_vid(
                         share_id, pass_code, f.get("id"), name, size)))
             if folders:
+                try:
+                    season, epi = self._title_nums(title)
+                    if season is not None or epi is not None:
+                        folders = sorted(folders, key=lambda f: self._hint_rank(
+                            f.get("name"), season, epi))
+                except Exception:
+                    pass
                 for f in folders[:10]:
                     label = tag + "目录 " + self._clean_label(f.get("name"))
                     if len(folders) == 1 and not videos:
@@ -5282,6 +5378,20 @@ class PanPikpakSpider:
                 label = tag + "打开分享（%s）" % reason
                 eps.append("%s$%s" % (label, self._lazy_vid(
                     share_id, pass_code, "")))
+        # 跨分享统一再排一次：帖子标题写的是「第十季第27集」，
+        # 第二个分享里的「20261222第27期」要提到最前面，
+        # 否则默认播的是第一个分享里的某个季。
+        if eps and title:
+            try:
+                season, epi = self._title_nums(title)
+                if season is not None or epi is not None:
+                    order = sorted(
+                        range(len(eps)),
+                        key=lambda i: self._hint_rank(
+                            eps[i].split("$", 1)[0], season, epi))
+                    eps = [eps[i] for i in order]
+            except Exception:
+                pass
         return eps
 
 
@@ -6108,7 +6218,6 @@ def build_detail(post):
     text = clean_text(body)
     vod = post_to_vod(post)
     vod["vod_year"] = (post.get("date") or "")[:4]
-    vod["vod_area"] = "磁力"
     vod["vod_actor"] = ""
     vod["vod_director"] = ""
     vod["vod_content"] = text[:1200] or vod["vod_name"]
@@ -6121,6 +6230,15 @@ def build_detail(post):
     froms, urls = [], []
 
     mags = pick_magnets(body)
+    pk_links = vod.get("_pk_links") or []
+    if mags and pk_links:
+        vod["vod_area"] = "磁力 / PikPak"
+    elif mags:
+        vod["vod_area"] = "磁力"
+    elif pk_links:
+        vod["vod_area"] = "PikPak"
+    else:
+        vod["vod_area"] = "图文"
     if mags:
         items = ["磁力%d$%s" % (i + 1, m) for i, m in enumerate(mags)]
         froms.append("磁力")
@@ -6128,7 +6246,12 @@ def build_detail(post):
 
     vod["vod_play_from"] = "$$$".join(froms)
     vod["vod_play_url"] = "$$$".join(urls)
-    vod["vod_play_note"] = "注意：磁力需要系统里有 BT 下载器（迅雷/qBittorrent 一类），App 本身不下 BT"
+    if mags:
+        vod["vod_play_note"] = ("注意：磁力需要系统里有 BT 下载器"
+                                "（迅雷/qBittorrent 一类），App 本身不下 BT")
+    elif pk_links:
+        vod["vod_play_note"] = ("PikPak 线路直接播网盘分享，不用转存；"
+                                "分享要提取码的已自动带上")
     return vod
 
 _warmup_done = set()
@@ -6171,25 +6294,64 @@ def warmup_all():
     jobs.append((CAT_ID, batches))
     for tid in TAG_IDS:
         jobs.append((tid, batches))
+    # 首页混排用到的网盘区也预热第一批，别让首页第一次打开等太久
+    for tid in (CAT_PIKPAK, CAT_APEX):
+        jobs.append((tid, batches[:1]))
     for tid, bs in jobs:
         threading.Thread(target=_job, args=(tid, bs), daemon=True).start()
 
-def home_list():
-    out, seen = [], set()
+def _home_posts(tid):
     try:
-        posts = _fetch_batch(CAT_ID, 0)[:PER_PAGE]
-        _prefetch_next(CAT_ID, 1)
+        posts = _fetch_batch(tid, 0)
     except Exception:
         try:
-            posts = _posts({"categories": CAT_ID, "page": 1, "per_page": PER_PAGE})
+            posts = _posts({"categories": tid, "page": 1,
+                            "per_page": max(PER_PAGE, HOME_MIX_PER)})
         except Exception:
-            return out
-    for p in posts:
-        pid = p.get("id")
-        if pid in seen:
-            continue
-        seen.add(pid)
-        out.append(post_to_vod(p))
+            posts = []
+    return posts or []
+
+
+def _is_pikpak_post(post):
+    body = ((post.get("content") or {}).get("rendered") or "")
+    low = body.lower()
+    return "mypikpak" in low or "pikpak.com/s/" in low
+
+
+def home_list():
+    """首页三路混排：磁力总汇 + PikPak资源 + ApexDrive。
+    原版只取磁力总汇，所以首页一条 PikPak 网盘资源都看不到。"""
+    buckets = []
+    for tid in HOME_MIX:
+        try:
+            buckets.append(_home_posts(tid)[:HOME_MIX_PER])
+        except Exception:
+            buckets.append([])
+    for tid, b in zip(HOME_MIX, buckets):
+        if b and tid in (CAT_PIKPAK, CAT_APEX):
+            try:
+                _prefetch_next(tid, 1)
+            except Exception:
+                pass
+    out, seen = [], set()
+    total = max([len(b) for b in buckets] or [0])
+    for i in range(total):
+        for tid, b in zip(HOME_MIX, buckets):
+            if i >= len(b):
+                continue
+            p = b[i]
+            pid = p.get("id")
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            try:
+                v = post_to_vod(p)
+            except Exception:
+                continue
+            if tid in (CAT_PIKPAK, CAT_APEX):
+                r = _to_text(v.get("vod_remarks"))
+                v["vod_remarks"] = ("PikPak · " + r) if r else "PikPak"
+            out.append(v)
     return out
 
 def _cat_params(tid, batch_idx, per_page):
@@ -6423,13 +6585,26 @@ class Spider:
                 PREFETCH_BATCHES = max(0, min(8, int(pf)))
             except (TypeError, ValueError):
                 pass
+        # 图文区（美女写真/Cosplay/JAV.PHOTO/情色小说）在播放器里没有视频线路，
+        # 不想看到就在 ext 写 "galleryCats": 0
+        gc = ext.get("galleryCats")
+        if gc is None:
+            gc = ext.get("gallery_cats")
+        if gc is not None:
+            try:
+                self._show_gallery = str(gc).strip().lower() not in (
+                    "0", "false", "off", "no", "close", "关", "关闭")
+            except Exception:
+                pass
         for _sess in (self.s, self.session, self.sess):
             _apply_proxy_to_session(_sess)
         return None
 
     def homeContent(self, filter=None):
+        show_gallery = getattr(self, "_show_gallery", True)
         classes = [{"type_id": str(c["type_id"]), "type_name": c["type_name"]}
-            for c in CATE]
+            for c in CATE
+            if show_gallery or _safe_int(c["type_id"]) not in GALLERY_CATS]
         classes.append({"type_id": "root", "type_name": "6盘"})
         # 网盘目录浏览：配了凭据才出分类，没配就不占地方
         try:
@@ -6452,7 +6627,22 @@ class Spider:
         return {"class": classes, "filters": {}}
 
     def homeVideoContent(self):
-        return {"list": []}
+        now = time.time()
+        try:
+            hit = self._home_videos_cache
+            if hit and now - hit[0] < max(60, LIST_CACHE_TTL):
+                return {"list": hit[1]}
+        except Exception:
+            hit = None
+        try:
+            lst = home_list()
+        except Exception:
+            lst = []
+        try:
+            self._home_videos_cache = (time.time(), lst)
+        except Exception:
+            pass
+        return {"list": lst}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         raw = str(tid)
@@ -6577,7 +6767,7 @@ class Spider:
         if not links or not pk.enable:
             return
         try:
-            eps = pk.episodes(links)
+            eps = pk.episodes(links, vod.get("vod_name") or "")
         except Exception:
             eps = []
         if not eps:
