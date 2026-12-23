@@ -3967,6 +3967,9 @@ PK_API_USER = "https://user.mypikpak.net"
 PK_FILE_PREFIX = "pkf:"
 PK_LAZY_PREFIX = "pks:"
 PK_OFFLINE_PREFIX = "pkoff:"
+# 浏览「我自己的 PikPak 盘」（对应 GetAV 的 PikPak盘 分类）
+PK_MYDIR_PREFIX = "pkmy:"
+PK_MYFILE_PREFIX = "pkmf:"
 PK_OFFLINE_REDIRECT = "xlaccsdk01://callback?login_type=bind&state="
 PK_CLIENT_SECRET = "dbw2OtmVEeuUvIptb1Coyg"
 PK_LINK_RE = re.compile(
@@ -4767,6 +4770,9 @@ class PanPikpakSpider:
                                 "pikpak_token", "pikpakToken"))
         self.offline_enable = _flag(("pikpak_offline", "pikpakOffline",
                                      "enableOfflinePikpak"), True)
+        # 首页「PikPak盘」分类（浏览自己网盘）：默认开，ext 写 pikpakBrowse: 0 关掉
+        self.browse_enable = _flag(("pikpakBrowse", "pikpak_browse",
+                                    "pikpak浏览"), True)
         self.offline_wait = _num(("pikpak_wait", "pikpakWait"), 14, 5, 60)
         self.offline_quota_guard = _flag(
             ("pikpak_quota_guard", "pikpakQuotaGuard"), True)
@@ -5711,6 +5717,175 @@ class PanPikpakSpider:
                 link = ""
         return link
 
+    # ---------- 浏览自己的 PikPak 盘（照 GetAV 的「PikPak盘」做法） ----------
+    def browse_available(self):
+        """配了账号/token 才在首页出「PikPak盘」分类；ext pikpakBrowse:0 可关。"""
+        if not getattr(self, "browse_enable", True):
+            return False
+        try:
+            return bool(self.offline_ready)
+        except Exception:
+            return False
+
+    def _my_api(self, path_qs):
+        """自己网盘里的 GET：token 过期(16/401)时清掉重新登录一次。"""
+        tok = self._auth()
+        if not tok:
+            return {}
+        url = PK_API_DRIVE + path_qs
+        j = self._offline_req(url, "GET", None, tok)
+        code = (j or {}).get("error_code") if isinstance(j, dict) else None
+        if code in (16, 401):
+            with self._lock:
+                self.access_token = ""
+                self.token_exp = 0
+            try:
+                tok = self._auth()
+            except Exception:
+                tok = ""
+            if tok:
+                j = self._offline_req(url, "GET", None, tok)
+        return j if isinstance(j, dict) else {}
+
+    def _my_raw_list(self, parent_id=""):
+        params = {
+            "limit": 200,
+            "thumbnail_size": "SIZE_MEDIUM",
+            "filters": json.dumps({"trashed": {"eq": False},
+                                   "phase": {"eq": "PHASE_TYPE_COMPLETE"}}),
+        }
+        if parent_id:
+            params["parent_id"] = str(parent_id)
+        j = self._my_api("/drive/v1/files?" + urllib.parse.urlencode(params))
+        return (j or {}).get("files") or []
+
+    def my_items(self, parent_id=""):
+        dirs, files, seen = [], [], set()
+        try:
+            raw = self._my_raw_list(parent_id)
+        except Exception:
+            raw = []
+        for f in raw:
+            if not isinstance(f, dict):
+                continue
+            fid = str(f.get("id") or "").strip()
+            name = str(f.get("name") or "").strip()
+            if not fid or not name or fid in seen:
+                continue
+            seen.add(fid)
+            try:
+                size = int(f.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if "folder" in str(f.get("kind") or "").lower():
+                dirs.append({"fid": fid, "name": name})
+                continue
+            if not name.lower().endswith(PK_VIDEO_EXT):
+                continue
+            files.append({"fid": fid, "name": name, "size": size})
+        dirs.sort(key=lambda x: x["name"])
+        files.sort(key=lambda x: x["name"])
+        return dirs, files
+
+    def my_page(self, parent_id="", page=1, size=100):
+        try:
+            page = max(1, int(page))
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            dirs, files = self.my_items(parent_id)
+        except Exception:
+            dirs, files = [], []
+        out = [{"vod_id": PK_MYDIR_PREFIX + d["fid"], "vod_name": d["name"],
+                "vod_pic": FOLDER_PIC, "vod_remarks": "目录",
+                "vod_tag": "folder", "ratio": 1.33} for d in dirs]
+        out += [{"vod_id": PK_MYFILE_PREFIX + f["fid"], "vod_name": f["name"],
+                 "vod_pic": VIDEO_PIC, "vod_remarks": _format_size(f["size"]),
+                 "ratio": 1.33} for f in files]
+        total = len(out)
+        start = (page - 1) * size
+        pagecount = max(1, (total + size - 1) // size)
+        return {"list": out[start:start + size], "page": page,
+                "pagecount": pagecount, "limit": size, "total": total}
+
+    def _my_info(self, fid):
+        if not fid:
+            return {}
+        qs = urllib.parse.urlencode({"thumbnail_size": "SIZE_LARGE",
+                                     "with_audit": "true"})
+        return self._my_api("/drive/v1/files/" + urllib.parse.quote(str(fid))
+                            + "?" + qs)
+
+    def my_detail(self, fid, folder=False):
+        if not folder:
+            name = "PikPak文件"
+            try:
+                name = str(self._my_info(fid).get("name") or "") or name
+            except Exception:
+                pass
+            return {"list": [{
+                "vod_id": PK_MYFILE_PREFIX + fid,
+                "vod_name": name, "vod_pic": VIDEO_PIC,
+                "vod_content": "PikPak盘文件",
+                "vod_play_from": "PikPak盘",
+                "vod_play_url": "%s$%s%s" % (_ep_name(name),
+                                            PK_MYFILE_PREFIX, fid)}]}
+        dirs, files = [], []
+        try:
+            dirs, files = self.my_items(fid)
+        except Exception:
+            pass
+        eps = ["%s$%s%s" % (_ep_name(f["name"]), PK_MYFILE_PREFIX, f["fid"])
+               for f in files]
+        # 只有一层子目录的常见情况：直接把里面的视频铺出来，省一层点击
+        if not files and len(dirs) == 1:
+            try:
+                dirs2, files2 = self.my_items(dirs[0]["fid"])
+            except Exception:
+                dirs2, files2 = [], []
+            eps += ["%s$%s%s" % (_ep_name(f["name"]), PK_MYFILE_PREFIX,
+                                 f["fid"]) for f in files2]
+            for d in dirs2:
+                eps.append("%s$%s%s" % (_ep_name(d["name"], "目录"),
+                                        PK_MYDIR_PREFIX, d["fid"]))
+        return {"list": [{
+            "vod_id": PK_MYDIR_PREFIX + fid, "vod_name": "PikPak盘",
+            "vod_pic": FOLDER_PIC, "vod_content": "PikPak盘目录",
+            "vod_play_from": "PikPak盘" if eps else "",
+            "vod_play_url": "#".join(eps)}]}
+
+    def my_play(self, fid):
+        fid = str(fid or "").strip()
+        header = {"User-Agent": self._ua, "Referer": "https://mypikpak.com/"}
+        if not fid:
+            return {"parse": 0, "jx": 0, "url": "", "header": header,
+                    "msg": "PikPak 文件 id 为空"}
+        try:
+            url = self.offline_url(fid)
+        except Exception as e:
+            return {"parse": 0, "jx": 0, "url": "", "header": header,
+                    "msg": "PikPak 取直链失败: %s" % str(e)[:60]}
+        if not url:
+            return {"parse": 0, "jx": 0, "url": "", "header": header,
+                    "msg": "PikPak 取不到直链（文件可能受限），过会儿再点一次"}
+        if self.use_proxy:
+            try:
+                proxy = _PkStreamProxy.instance()
+
+                def _refresh():
+                    return self.offline_url(fid), dict(header)
+
+                sid = proxy.register(url, dict(header), refresh=_refresh)
+                # 代理拉不到就退回直链，别让播放器对着 502 转圈
+                if sid and proxy.probe(sid):
+                    return {"parse": 0, "jx": 0, "playUrl": "",
+                            "url": "%s/s/%s" % (proxy.base_url(), sid),
+                            "header": dict(header)}
+            except Exception:
+                pass
+        return {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+                "header": header, "format": "video/mp4"}
+
     @staticmethod
     def _pct(task):
         try:
@@ -6621,6 +6796,13 @@ class Spider:
         except Exception:
             pass
         try:
+            pkp = getattr(self, "pkp", None)
+            if pkp is not None and pkp.browse_available():
+                classes.append({"type_id": PK_MYDIR_PREFIX,
+                                "type_name": "PikPak盘"})
+        except Exception:
+            pass
+        try:
             threading.Thread(target=warmup_all, daemon=True).start()
         except Exception:
             pass
@@ -6654,6 +6836,16 @@ class Spider:
                 return {"list": [], "page": 1, "pagecount": 1,
                         "limit": 100, "total": 0}
             return pgy.categoryContent(raw, pg, filter, extend)
+        if raw.startswith(PK_MYDIR_PREFIX):
+            pkp = getattr(self, "pkp", None)
+            if pkp is None:
+                return {"list": [], "page": 1, "pagecount": 1,
+                        "limit": 100, "total": 0}
+            return pkp.my_page(raw[len(PK_MYDIR_PREFIX):].strip(), pg)
+        if raw.startswith(PK_MYFILE_PREFIX):
+            # 文件不走分类列表，点开直接进详情
+            return {"list": [], "page": 1, "pagecount": 1,
+                    "limit": 100, "total": 0}
         head = raw.split("@")[0]
         if head == "root" or head.startswith(PAN6_BROWSE_PREFIX) \
                 or head.startswith(PAN6_FILE_PREFIX):
@@ -6692,6 +6884,18 @@ class Spider:
                 return {"list": []}
             try:
                 return pgy.detailContent(ids)
+            except Exception:
+                return {"list": []}
+        if vid.startswith(PK_MYDIR_PREFIX) or vid.startswith(PK_MYFILE_PREFIX):
+            pkp = getattr(self, "pkp", None)
+            if pkp is None:
+                return {"list": []}
+            try:
+                if vid.startswith(PK_MYFILE_PREFIX):
+                    return pkp.my_detail(vid[len(PK_MYFILE_PREFIX):].strip(),
+                                         folder=False)
+                return pkp.my_detail(vid[len(PK_MYDIR_PREFIX):].strip(),
+                                     folder=True)
             except Exception:
                 return {"list": []}
         try:
@@ -6889,6 +7093,13 @@ class Spider:
                     or pid.startswith(PK_LAZY_PREFIX)
                     or pid.startswith(PK_OFFLINE_PREFIX)):
                 return self.pkp.playerContent(pid)
+
+            if pid.startswith(PK_MYFILE_PREFIX):
+                pkp = getattr(self, 'pkp', None)
+                if pkp is None:
+                    return {'parse': 0, 'jx': 0, 'url': '',
+                        'header': header, 'msg': 'PikPak 未初始化'}
+                return pkp.my_play(pid[len(PK_MYFILE_PREFIX):].strip())
 
             if pid.startswith('magnet:'):
                 return {'parse': 0, 'jx': 0, 'playUrl': '',
