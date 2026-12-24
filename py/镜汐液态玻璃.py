@@ -218,6 +218,11 @@ def _fallback_lyric(song):
         j = _json(u, {"Referer": "https://www.kuwo.cn/"})
         arr = ((j or {}).get("data") or {}).get("lrclist") or []
         return "\n".join("[%s]%s" % (x.get("time"), x.get("lineLyric")) for x in arr)
+    if src == "qq" and key:
+        u = "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?" + urllib.parse.urlencode(
+            {"songmid": key, "format": "json", "nobase64": 1})
+        j = _json(u, {"Referer": "https://y.qq.com/"})
+        return (j or {}).get("lyric") or ""
     return ""
 
 
@@ -236,11 +241,28 @@ def _fallback_play(song):
     for u in urls:
         try:
             body = _http(u, {"Referer": "https://music.163.com/" if "126.net" in u else "https://www.kugou.com/"}, 8)
+            if "outer/url" in u and "<html" not in body:
+                return u
             j = json.loads(body)
             if isinstance(j, dict) and j.get("url"):
                 return j["url"]
         except Exception:
             continue
+    # 跨源按歌名搜酷狗 hash 兜底（仅一次）
+    title = (song.get("title") or song.get("name") or "").strip()
+    if title and src != "kugou":
+        arr = _fallback_search(title + " " + (song.get("artist") or ""), 3)
+        for item in arr:
+            h = item.get("hash") or (item.get("id") if item.get("source") == "kugou" else "")
+            if not h:
+                continue
+            try:
+                u = "https://mcp.nianxinxz.com/share/ceshi/kg.php?hash=" + urllib.parse.quote(h, safe="")
+                j = _json(u, {"Referer": "https://www.kugou.com/"}, 8)
+                if j and j.get("url"):
+                    return j["url"]
+            except Exception:
+                continue
     return ""
 
 
@@ -380,7 +402,10 @@ class Spider(_BaseSpider):
                 pass
         # 降级：tid 一路用网易云榜单
         try:
-            pid = str(tid).split("_")[-1]
+            raw = str(tid).strip()
+            pid = raw.split("_")[-1] if "_" in raw else raw
+            if not pid.isdigit():
+                pid = "3778678"
             return {"list": [_flat(x) for x in _fallback_playlist(pid)], "page": 1,
                     "pagecount": 1, "limit": 30, "total": 0}
         except Exception:
@@ -431,6 +456,11 @@ class Spider(_BaseSpider):
     def _handle_proxy(self, param):
         v = _lower_params(param)
         action = str(v.get("action") or "").strip().lower()
+        # 兼容旧版 HTML 将 query 一并编码进 action 的请求
+        if "?" in action:
+            act, extra = action.split("?", 1)
+            v.update(_lower_params(extra))
+            action = act.strip().lower()
         c = _load_core()
 
         if action in ("ping", "bootstrap"):
@@ -461,9 +491,12 @@ class Spider(_BaseSpider):
                     if k not in seen:
                         seen.add(k)
                         out.append(it)
+                if not out:
+                    out = [_flat(x) for x in _fallback_playlist(3778678, 30)]
                 return _json_resp({"ok": True, "list": out[:60], "class": h.get("class") or []})
             except Exception as exc:
-                return _json_resp({"ok": False, "error": str(exc)[:200]}, 500)
+                out = [_flat(x) for x in _fallback_playlist(3778678, 30)]
+                return _json_resp({"ok": True, "list": out[:60], "class": [], "warning": str(exc)[:120]})
 
         if action in ("category", "list"):
             tid = v.get("tid") or v.get("id") or "3778678"
