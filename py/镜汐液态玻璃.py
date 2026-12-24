@@ -546,14 +546,31 @@ class Spider(_BaseSpider):
 
         if action == "lyric":
             ident = str(v.get("key") or v.get("id") or "")
+            title = str(v.get("name") or v.get("title") or "")
+            artist = str(v.get("singer") or v.get("artist") or "")
             song = {"id": ident, "source": v.get("flag") or v.get("source") or "",
-                    "lyricId": ident, "title": v.get("name") or "", "artist": v.get("singer") or ""}
+                    "lyricId": ident, "title": title, "artist": artist,
+                    "name": title, "singer": artist}
             try:
                 lrc = ""
                 if c is not None and hasattr(c, "_fetch_lyric"):
                     lrc = c._fetch_lyric(song) or ""
                 if not lrc:
                     lrc = _fallback_lyric(song)
+                # _token / 无 source 时按歌名搜索匹配曲目再取一次歌词
+                if not lrc and title:
+                    matches = _fallback_search(title + " " + artist, 3)
+                    for m in matches:
+                        s2 = dict(song, id=str(m.get("id") or ""),
+                                  lyricId=str(m.get("lyricId") or m.get("id") or ""),
+                                  source=m.get("source") or "",
+                                  hash=m.get("hash") or "")
+                        if c is not None and hasattr(c, "_fetch_lyric"):
+                            lrc = c._fetch_lyric(s2) or ""
+                        if not lrc:
+                            lrc = _fallback_lyric(s2)
+                        if lrc:
+                            break
                 return _json_resp({"ok": True, "lyric": lrc, "lrc": lrc})
             except Exception as exc:
                 return _json_resp({"ok": False, "error": str(exc)[:200]}, 500)
