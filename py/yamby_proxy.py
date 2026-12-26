@@ -1,69 +1,3 @@
-# coding=utf-8
-#!/usr/bin/python
-# ============================================================================
-# Emby 直连源（catvod py 源 / OK影视 · 影视仓 · TVBox 通用）
-# yamby_proxy 简化优化版 v6（只保留「直连 Emby」一种模式）
-# ============================================================================
-# 面向：自建服 / 朋友服、账号密码登录、strm / 网盘片源、需要观看记录。
-#
-# 播放方式只有一种：直连 Emby —— 返回 /emby/Videos/{id}/stream?static=true...，
-# token 只走 X-Emby-Token 请求头；302 到网盘/CDN 由 Emby 服务端处理，播放器
-# 直接请求 Emby 即可（等同原版 playMode=emby）。不再提供脚本跟 302 取 CDN 直链
-# （cdn）与后台测速（auto），详情页也不再拆「直连/高速」两条重复线路。
-#
-# 相对原 yamby_proxy.py 保留/修正的点：
-#   1) token 不进 URL：API 与流请求只走 X-Emby-Token 头；需要兼容不转发请求头
-#      的播放器时设 tokenQuery=true（追加 X-Emby-Token 查询参数）。
-#   2) 401 token 过期：内存 / 9978 缓存作废 → 强制重登 → 原请求重放一次。
-#   3) 会话上报：PlaybackInfo 带 MediaSourceId，Sessions/Playing 用实际
-#      MediaSourceId；新开播放先给上一条会话发 Stopped 再建新会话；守护线程
-#      用 Event.wait 可立即停；有 RuntimeTicks 时播完自动收尾。
-#   4) 缓存键含「服务器+用户」隔离；搜索支持分页；首页可选回填最近入库
-#      （homeList）；剧集可列出全部 MediaSource（episodeAllSources）。
-#   5) 异常不再静默：失败返回 msg 并记 last_error；debug=true 打印日志。
-#   6) 封面 imageKey 保留 api_key 查询参数，如 nginx 会拦可设 false。
-#
-# 前缀型反代（例如 https://emby.5671234.xyz/http://1.2.3.4:8096）：
-#   把完整地址直接填进 server（或 "server":"https://emby.5671234.xyz",
-#   "upstream":"http://1.2.3.4:8096"）。直连模式下所有请求都按 baseUrl 发出，
-#   注意前缀里要写全 http:// 或 https://，与 Emby 实际协议一致。
-#
-# extend 示例（全部可选项，只写 server/username/password 即可跑）：
-# {
-#   "server": "http://192.168.1.10:8096",
-#   "username": "yourname",
-#   "password": "yourpass",
-#   "apiKey": "",                // 有 api_key 可不填账号密码（userId 可选）
-#   "userId": "",
-#   "silentPlay": true,          // true=不上报会话；公益服/要看观看记录设 false
-#   "reportProgress": true,      // silentPlay=false 时后台定时上报进度
-#   "reportInterval": 30,
-#   "episodeAllSources": true,   // 剧集多版本全部列出；false=只取第一个
-#   "maxSources": 6,
-#   "tokenQuery": false,         // 播放器不带自定义头时设 true，追加 X-Emby-Token 查询参数
-#   "verify": false,             // 自签证书保持 false；正规证书可设 true
-#   "timeout": 15,
-#   "connectTimeout": 5,
-#   "pageSize": 30,
-#   "searchSize": 50,
-#   "cache": 0,                  // 列表/搜索缓存秒数，0=关
-#   "homeList": true,
-#   "homeLimit": 18,
-#   "includeTypes": "Movie,Series",
-#   "skipLibs": "播放列表,相机,收藏,专题,继续",
-#   "imageKey": true,
-#   "proxy": "",                  // 盒子本机出站代理（Clash 等），能直连 server 就留空
-#   "upstream": "",               // 路径前缀型反代可显式填回源地址，如 http://1.2.3.4:8096
-#   "thread": 0,
-#   "threadBase": "http://127.0.0.1:7777/",
-#   "deviceName": "Yamby",
-#   "clientVersion": "1.0.2",
-#   "ua": "Yamby/1.0.2(Android)",
-#   "tokenTtl": 21600,
-#   "shellCache": true,          // 壳提供 9978 缓存时持久化 token
-#   "debug": false
-# }
-# ============================================================================
 import hashlib
 import json
 import re
@@ -89,19 +23,12 @@ except Exception:
 _TICKS = 10000000
 _LOCK = threading.RLock()
 _TOKEN_CACHE = {}
-_ALIVE = {}          # key -> stop_event（当前设备的保活线程）
+_ALIVE = {}
 
-
-# ---------------------------------------------------------------------------
-# 路径前缀型反代识别：如 https://emby.5671234.xyz/http://1.2.3.4:8096
-#   仅用于判断 server 是否已带「回源前缀」；配合 upstream 配置做拼接。
-# ---------------------------------------------------------------------------
 _PREFIX_SCHEMED_RE = re.compile(r'^/(https?://[^/]+)(/.*)?$', re.I)
 _PREFIX_HOSTPORT_RE = re.compile(r'^/((?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\]):\d{2,5})(/.*)?$')
 
-
 def _parse_prefix_target(host):
-    """从地址 path 解析路径前缀反代的回源目标；不是此类反代返回 ('', '')。"""
     try:
         path = urlsplit(host or '').path or ''
         m = _PREFIX_SCHEMED_RE.match(path)
@@ -114,12 +41,10 @@ def _parse_prefix_target(host):
         pass
     return '', ''
 
-
 class Spider(BaseSpider):
     def getName(self):
         return 'EMBY_Pro'
 
-    # ---------------- 初始化 ----------------
     def init(self, extend):
         cfg = {}
         try:
@@ -138,7 +63,6 @@ class Spider(BaseSpider):
         self.userId = str(cfg.get('userId', '') or '').strip()
         self.proxy_str = str(cfg.get('proxy', '') or '').strip()
 
-        # ---- 前缀反代配合：server 只写反代域名时，可用 upstream 补出回源前缀 ----
         up = str(cfg.get('upstream', '') or '').strip().rstrip('/')
         if up:
             if '://' not in up:
@@ -158,24 +82,19 @@ class Spider(BaseSpider):
         self.shellCache = bool(cfg.get('shellCache', True))
         self.debug = bool(cfg.get('debug', False))
 
-        # 设备伪装
         self.clientName = str(cfg.get('deviceName', '') or cfg.get('clientName', '') or 'Yamby')
         self.clientVersion = str(cfg.get('clientVersion', '') or '1.0.2')
         self.ua = str(cfg.get('ua', '') or ('Yamby/%s(Android)' % self.clientVersion))
 
-        # 会话上报
         self.silentPlay = bool(cfg.get('silentPlay', True))
         self.reportProgress = bool(cfg.get('reportProgress', True))
         self.reportInterval = max(5, int(cfg.get('reportInterval', 30) or 30))
         self.maxReportHours = max(1, int(cfg.get('maxReportHours', 6) or 6))
 
-        # 封面
         self.imageKey = bool(cfg.get('imageKey', True))
 
-        # 播放（只有直连 Emby 一种模式）
         self.tokenQuery = bool(cfg.get('tokenQuery', False))
 
-        # 列表
         self.includeTypes = str(cfg.get('includeTypes', 'Movie,Series') or 'Movie,Series')
         self.maxSources = max(1, int(cfg.get('maxSources', 6) or 6))
         self.episodeAllSources = bool(cfg.get('episodeAllSources', True))
@@ -192,7 +111,6 @@ class Spider(BaseSpider):
         if self.threadBase and not self.threadBase.endswith('/'):
             self.threadBase += '/'
 
-        # 会话对象
         self.session = requests.Session()
         self.session.headers.update({'User-Agent': self.ua, 'Accept': 'application/json'})
         self.session.verify = self.verify
@@ -230,7 +148,6 @@ class Spider(BaseSpider):
         if self.debug:
             print('[EMBY_Pro] %s' % msg)
 
-    # ---------------- 基础工具 ----------------
     def _full(self, path):
         if path.startswith('http://') or path.startswith('https://'):
             return path
@@ -258,14 +175,12 @@ class Spider(BaseSpider):
                 self._cache.pop(k, None)
         self._cache[key] = (time.time() + self.cacheTtl, value)
 
-    # ---------------- HTTP ----------------
     def _auth_header(self):
         return 'MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s"' % (
             self.clientName, self.clientName, self.deviceId, self.clientVersion)
 
     def _rq(self, method, path, token=None, params=None, headers=None, body=None,
             timeout=None, allow_redirects=True, stream=False):
-        """统一请求入口：token 只放 X-Emby-Token 头，绝不拼进 URL。"""
         url = self._full(path)
         h = {'User-Agent': self.ua}
         if token:
@@ -293,7 +208,6 @@ class Spider(BaseSpider):
 
     def _call(self, method, path, params=None, body=None, token=None, timeout=None,
               allow_redirects=True, stream=False, retry_auth=True):
-        """带 token 过期的单次自动重登重试。"""
         tok = token
         if not tok:
             info = self.getAccessToken()
@@ -319,7 +233,6 @@ class Spider(BaseSpider):
         user = info.get('User') or {}
         return str(user.get('Id') or ''), str(info.get('AccessToken') or '')
 
-    # ---------------- token ----------------
     def _tkey(self):
         raw = '%s|%s|%s' % (self.baseUrl, self.username, hashlib.md5(self.password.encode('utf-8')).hexdigest())
         return 'emby_token_' + hashlib.md5(raw.encode('utf-8')).hexdigest()
@@ -422,7 +335,6 @@ class Spider(BaseSpider):
                 self._log('登录失败 HTTP %s：%s' % (r.status_code, r.text.strip()[:120]))
         return None
 
-    # ---------------- 首页 / 分类 / 搜索 ----------------
     def _libraries(self):
         uid, token = self._ctx()
         if not uid:
@@ -607,7 +519,6 @@ class Spider(BaseSpider):
     def searchContentPage(self, key, quick=False, pg='1'):
         return self.searchContent(key, quick, pg)
 
-    # ---------------- 详情 ----------------
     def _item_detail(self, item_id, uid, token):
         cached = self._detailMap.get(item_id)
         if cached:
@@ -681,7 +592,6 @@ class Spider(BaseSpider):
         return out
 
     def _fill_lines(self, entries, play_from, play_url, tag):
-        """entries: [(label, item_id, source_id)] → 单线路 tag；pid = item_id[_source_id]。"""
         if not entries:
             play_from.append(tag)
             play_url.append('')
@@ -777,7 +687,7 @@ class Spider(BaseSpider):
                                 entries.append((label, eid, sid))
                     self._fill_lines(entries, play_from, play_url, 'EMBY-剧集')
                 else:
-                    # 非剧集文件夹：列子项
+
                     for child in self._children(did, uid, token):
                         cid = str(child.get('Id') or '')
                         if not cid:
@@ -794,7 +704,6 @@ class Spider(BaseSpider):
             self._log('详情异常：%s' % str(e)[:120])
             return {'list': [], 'msg': str(e)[:120]}
 
-    # ---------------- 播放 ----------------
     def _is_remote(self, src):
         if not isinstance(src, dict):
             return False
@@ -819,7 +728,6 @@ class Spider(BaseSpider):
         return []
 
     def _pb_open(self, item_id, source_id, uid, token):
-        """PlaybackInfo：取 PlaySessionId + MediaSources（会话上报 & 兜底直链用）。"""
         params = {'UserId': uid} if uid else {}
         body = {}
         if source_id:
@@ -844,7 +752,6 @@ class Spider(BaseSpider):
         return sid, sources
 
     def _stream_url(self, item_id, source_id, token=None):
-        """Emby 流地址：不再带 api_key（nginx 会因 URL 含 token 直接 403）。"""
         q = [('static', 'true')]
         if source_id:
             q.append(('mediaSourceId', source_id))
@@ -865,9 +772,7 @@ class Spider(BaseSpider):
         except Exception:
             return url
 
-    # ---------- 会话上报 ----------
     def _begin_session(self, item_id, source_id, uid, token):
-        """返回 (play_session_id, media_source_id, pb_sources)。silentPlay=true 直接跳过。"""
         if self.silentPlay:
             return '', source_id, []
         sid, sources = self._pb_open(item_id, source_id, uid, token)
@@ -962,14 +867,13 @@ class Spider(BaseSpider):
             if _ALIVE.get(key) is stop_ev:
                 _ALIVE.pop(key, None)
 
-    # ---------------- 播放入口 ----------------
     def playerContent(self, flag, pid, vipFlags=None):
         try:
             ident = str(pid or '')
             if '$' in ident:
                 ident = ident.split('$')[-1]
             ident = ident.strip()
-            # 兼容旧详情页生成的「item[_source]_e/_c/_a」pid
+
             if '_' in ident:
                 head, tail = ident.rsplit('_', 1)
                 if tail in ('e', 'c', 'a'):
@@ -986,10 +890,8 @@ class Spider(BaseSpider):
             token = str(info.get('AccessToken') or '')
             uid = str((info.get('User') or {}).get('Id') or '')
 
-            # silentPlay=false：PlaybackInfo + Sessions/Playing
             sid, media_id, _sources = self._begin_session(item_id, source_id, uid, token)
 
-            # 直连：Emby /emby/Videos/{id}/stream（官方客户端同路），token 只走头
             url = self._stream_url(item_id, source_id, token)
             if self.tokenQuery:
                 url = self._add_token_query(url, token)
@@ -1007,7 +909,6 @@ class Spider(BaseSpider):
             self._log('播放解析异常：%s' % str(e)[:120])
             return {'url': '', 'msg': '播放解析异常: %s' % str(e)[:120]}
 
-    # ---------------- 工具 ----------------
     def _img(self, item_id, item, token, width):
         tag = str((item.get('ImageTags') or {}).get('Primary', '') or '')
         if not tag:
@@ -1045,7 +946,6 @@ class Spider(BaseSpider):
     def localProxy(self, param):
         return [404, 'text/plain', '', {}, 0]
 
-    # --- 9978 缓存（壳提供才用，不可用就只走内存） ---
     def _cache_usable(self):
         if not self.shellCache:
             return False
