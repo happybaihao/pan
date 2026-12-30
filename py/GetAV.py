@@ -1122,6 +1122,7 @@ PAN6_FILE_INFO_TTL = 120
 PAN6_FILE_INFO_CACHE_MAX = 200
 PAN6_DIR_TTL = 30
 PAN6_DIR_LIMIT = 100
+PAN6_DIR_MAX_PAGES = 60
 PAN6_DIR_CACHE_MAX = 300
 PAN6_SEARCH_TTL = 60
 PAN6_LOGIN_FAIL_TTL = 10
@@ -1838,23 +1839,51 @@ class Pan6Spider:
     def _p6_list_children(self, path, limit=50):
         path = _to_text(path) or "/"
         limit = max(1, _safe_int(limit, 50))
-        ckey = "%s|%d" % (path, limit)
+        ckey = path
         now = time.time()
         hit = self._p6_dir_cache.get(ckey)
         if hit and now - hit[0] < self.pan6_dir_ttl:
             return list(hit[1])
         parent = _p6_enc_str(5, path)
-        scan = _p6_enc_i64(2, limit)
-        scan += _p6_enc_msg(3, _p6_enc_str(1, "update")
-            + _p6_enc_str(2, "false"))
-        msg = _p6_enc_msg(1, parent) + _p6_enc_msg(3, scan)
-        data, err = self._p6_grpc("/v6.services.pub.PubUserFile/List", msg,
-            attempts=1, timeout=15)
-        if err or not data:
+        order = _p6_enc_msg(3, _p6_enc_str(1, "update")
+            + _p6_enc_i32(2, 0))
+        rows = []
+        seen_keys = set()
+        used_tokens = set()
+        token = ""
+        failed = False
+        for _page in range(PAN6_DIR_MAX_PAGES):
+            scan = b""
+            if token:
+                scan += _p6_enc_str(1, token)
+            scan += _p6_enc_i64(2, limit)
+            scan += order
+            msg = _p6_enc_msg(1, parent) + _p6_enc_msg(3, scan)
+            data, err = self._p6_grpc("/v6.services.pub.PubUserFile/List",
+                msg, attempts=1, timeout=15)
+            if err or not data or not isinstance(data, dict):
+                failed = True
+                break
+            for fb in _p6_as_msgs(data.get(1)):
+                row = self._p6_file_row(_p6_dec_fields(fb))
+                row_key = "%s|%s" % (row.get("identity") or "",
+                    row.get("path") or "")
+                if row_key in seen_keys:
+                    continue
+                seen_keys.add(row_key)
+                rows.append(row)
+            info = data.get(2)
+            if isinstance(info, list):
+                info = info[-1] if info else None
+            if isinstance(info, (bytes, bytearray)):
+                info = _p6_dec_fields(info)
+            token = _p6_as_str(info.get(1)) \
+                if isinstance(info, dict) else ""
+            if not token or token in used_tokens:
+                break
+            used_tokens.add(token)
+        if failed and not rows:
             return []
-        rows = [self._p6_file_row(_p6_dec_fields(fb))
-            for fb in _p6_as_msgs(data.get(1)
-                if isinstance(data, dict) else None)]
         if len(self._p6_dir_cache) >= PAN6_DIR_CACHE_MAX:
             self._p6_dir_cache.clear()
         self._p6_dir_cache[ckey] = (now, rows)
